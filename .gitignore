@@ -1,0 +1,17 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/speedwidget
+.superpowers/
+/build/
+.DS_Store
+
+# Local design/planning records are not part of the public source distribution.
+/docs/superpowers/
+/docs/design/popover-directions.html
+/docs/verification.md

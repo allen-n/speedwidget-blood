@@ -1,0 +1,171 @@
+namespace speedwidget
+
+priv fn executor_wait(mut job: QualityJob) -> Quality needs { std.sys.Process, std.sys.Clock } {
+    let started = std.perf.now_ns()
+    while std.perf.now_ns() - started < 5000000000 {
+        if poll_quality_job(mut job) is .Some(q) { return q }
+        std.time.sleep(std.time.millis(1))
+    }
+    Quality { error: "executor test exceeded five seconds" }
+}
+
+priv fn executor_fixture(name: str, timeout_ns: u64) -> Quality needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let job = start_quality_job("Tests/Fixtures/process-$name", timeout_ns)?
+    defer cancel_quality_job(move job)
+    executor_wait(mut job)
+}
+
+test "executor normal output checks fixed args null stdin and discarded stderr" {
+    provide { std.sys.Host } {
+        let q = executor_fixture("normal", 2000000000)?
+        assert q.download_mbps == .Some(125.0)
+        assert q.upload_mbps == .Some(25.0)
+        assert q.error.is_empty()
+    }
+}
+
+test "executor accumulates partial reads and delivers completion only once" {
+    provide { std.sys.Host } {
+        let job = start_quality_job("Tests/Fixtures/process-partial", 2000000000)?
+        defer cancel_quality_job(move job)
+        let started = std.perf.now_ns()
+        let first = poll_quality_job(mut job)
+        assert std.perf.now_ns() - started < 250000000
+        let q = match first { .Some(q) => q, .None => executor_wait(mut job) }
+        assert q.download_mbps == .Some(125.0)
+        assert q.upload_mbps == .Some(25.0)
+        assert q.error.is_empty()
+        assert poll_quality_job(mut job).is_none()
+        assert poll_quality_job(mut job).is_none()
+    }
+}
+
+test "executor preserves measurements and reports nonzero status" {
+    provide { std.sys.Host } {
+        let q = executor_fixture("nonzero", 2000000000)?
+        assert q.download_mbps == .Some(125.0)
+        assert q.upload_mbps.is_none()
+        assert q.error.contains("9")
+    }
+}
+
+test "executor missing executable returns spawn failure" {
+    provide { std.sys.Host } {
+        let missing = try {
+            let job = start_quality_job("/no-such-speedwidget-executable", 100000000)?
+            cancel_quality_job(move job)
+            false
+        } catch { std.sys.IoError { kind, .. } => kind == .NotFound }
+        assert missing
+    }
+}
+
+test "executor timeout discards earlier valid measurements" {
+    provide { std.sys.Host } {
+        let started = std.perf.now_ns()
+        let q = executor_fixture("timeout", 100000000)?
+        assert q.error.contains("timed out")
+        assert q.download_mbps.is_none()
+        assert q.upload_mbps.is_none()
+        assert std.perf.now_ns() - started < 1000000000
+    }
+}
+
+test "executor watches process deadline even after stdout EOF" {
+    provide { std.sys.Host } {
+        let q = executor_fixture("closed-stdout", 100000000)?
+        assert q.error.contains("timed out")
+        assert q.download_mbps.is_none()
+    }
+}
+
+test "executor bounds flood capture and each poll" {
+    provide { std.sys.Host } {
+        let job = start_quality_job("Tests/Fixtures/process-flood", 2000000000)?
+        defer cancel_quality_job(move job)
+        let finished = false
+        let started = std.perf.now_ns()
+        while !finished && std.perf.now_ns() - started < 3000000000 {
+            let polled = std.perf.now_ns()
+            let result = poll_quality_job(mut job)
+            assert std.perf.now_ns() - polled < 250000000
+            if result is .Some(q) {
+                assert q.error.contains("one MiB")
+                assert q.download_mbps.is_none()
+                finished = true
+            }
+            assert job.stdout.len() <= 1048576
+            std.time.sleep(std.time.millis(1))
+        }
+        assert finished
+    }
+}
+
+test "executor invalid UTF8 is a meaningful error" {
+    provide { std.sys.Host } {
+        let q = executor_fixture("invalid-utf8", 2000000000)?
+        assert q.error.contains("UTF-8")
+    }
+}
+
+priv fn executor_pid_alive(pid: u32) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/kill")
+    cmd.args = ["-0", "$pid"]
+    cmd.stderr = .Null
+    cmd.timeout_ns = 1000000000
+    let result = std.sys.Process.run_status(cmd)?
+    result.status is .Code { code: 0 }
+}
+
+test "executor cancel promptly kills and reaps a running job" {
+    provide { std.sys.Host } {
+        let job = start_quality_job("Tests/Fixtures/process-timeout", 2000000000)?
+        let pid = if job.child is .Some(child) { child.pid() } else { 0u32 }
+        let started = std.perf.now_ns()
+        cancel_quality_job(move job)
+        assert std.perf.now_ns() - started < 500000000
+        assert !executor_pid_alive(pid)?
+    }
+}
+
+test "executor deadline kills descendant holding stdout after leader exits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("speedwidget-executor-")?
+        defer dir.close() ?? ()
+        let executable = dir.join("fake-quality")?
+        std.sys.write_text(executable, std.sys.Fs.read_text("Tests/Fixtures/process-descendant")?)?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", executable.clone()]
+        chmod.timeout_ns = 1000000000
+        let _ = std.sys.Process.run(chmod)?
+        let job = start_quality_job(executable, 100000000)?
+        defer cancel_quality_job(move job)
+        let started = std.perf.now_ns()
+        let q = executor_wait(mut job)
+        assert q.error.contains("timed out")
+        assert q.download_mbps.is_none()
+        assert std.perf.now_ns() - started < 1000000000
+        // A descendant that escaped group cleanup would write this after 0.4s.
+        std.time.sleep(std.time.millis(500))
+        assert !std.sys.Fs.exists(dir.join("descendant-survived")?)?
+    }
+}
+
+test "executor delayed polling does not accept valid output after watchdog" {
+    provide { std.sys.Host } {
+        let job = start_quality_job("Tests/Fixtures/process-normal", 50000000)?
+        defer cancel_quality_job(move job)
+        std.time.sleep(std.time.millis(100))
+        let q = executor_wait(mut job)
+        assert q.error.contains("timed out")
+        assert q.download_mbps.is_none()
+        assert poll_quality_job(mut job).is_none()
+    }
+}
+
+test "executor zero watchdog allows normal completion" {
+    provide { std.sys.Host } {
+        let q = executor_fixture("normal", 0)?
+        assert q.error.is_empty()
+    }
+}

@@ -1,0 +1,94 @@
+namespace speedwidget
+
+/// Static decorative contours. Geometry is deliberately unrelated to measured network speed.
+priv fn paint_terrain(mut c: ui.canvas.Ctx) {
+    for i in 0..17 {
+        let n = i.to_f64().to_f32()
+        let y = 86.0 - n * 3.4
+        let spread = 42.0 - n * 1.3
+        let st = ui.canvas.StrokeStyle {
+            width: if i % 4 == 0 { 0.9 } else { 0.65 },
+            ink: ui.Color.from_rgb(if i % 4 == 0 { 0xffabb7 } else { 0xfa536e }, 0.38 + n * 0.025)
+        }
+        let a = ui.canvas.Pt { x: 56.0 - spread, y }
+        let b = ui.canvas.Pt { x: 54.0, y: y - 29.0 }
+        let d = ui.canvas.Pt { x: 70.0 + n * 0.2, y: y - 12.0 }
+        let e = ui.canvas.Pt { x: 56.0 + spread, y: y + 5.0 }
+        c.quad_bezier(a, ui.canvas.Pt { x: 41.0 - n * 0.1, y: y - 17.0 - n * 0.5 }, b, st)
+        c.quad_bezier(b, ui.canvas.Pt { x: 63.0, y: y - 46.0 + n * 0.5 }, d, st)
+        c.line(d, e, st)
+        c.quad_bezier(e, ui.canvas.Pt { x: 57.0, y: y + 23.0 - n * 0.25 }, a, st)
+    }
+    c.line(ui.canvas.Pt { x: 12.0, y: 104.0 }, ui.canvas.Pt { x: 105.0, y: 104.0 }, ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0x424454, 0.7), dash_period: 5.0, dash_duty: 0.2 })
+}
+
+priv fn valid_speed(value: Option<f64>) -> Option<f64> {
+    match value { .Some(n) => if n >= 0.0 && n < 1000000000000.0 { .Some(n) } else { .None }, .None => .None }
+}
+
+priv fn chart_scale(points: [HistoryPoint]) -> f64 {
+    let maximum = 1.0
+    for p in points {
+        if valid_speed(p.download) is .Some(n) { maximum = std.num.max(maximum, n) }
+        if valid_speed(p.upload) is .Some(n) { maximum = std.num.max(maximum, n) }
+    }
+    maximum * 1.1
+}
+
+/// Horizontal positions use elapsed time, never sample indices; in-range endpoints are inset.
+pub fn chart_x(at_ms: i64, now_ms: i64, hours: u64, width: f32) -> f32 {
+    if hours != 1 && hours != 6 && hours != 24 { return 6.0 }
+    let span = hours.to_f64() * 3600000.0
+    let fraction = std.num.clamp(1.0 - (now_ms.to_f64() - at_ms.to_f64()) / span, 0.0, 1.0)
+    6.0 + fraction.to_f32() * std.num.max(0.0, width - 12.0)
+}
+
+priv fn history_stem(mut c: ui.canvas.Ctx, x: f32, value: Option<f64>, scale: f64, rgb: u32) {
+    let .Some(n) = valid_speed(value) else { return }
+    let y = 72.0 - (n / scale * 66.0).to_f32()
+    let st = ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.from_rgb(rgb, 0.85) }
+    // An explicit zero is a short baseline cap, not the absence of a sample.
+    c.line(ui.canvas.Pt { x, y: std.num.min(y, 71.0) }, ui.canvas.Pt { x, y: 72.0 }, st)
+}
+
+priv fn paint_history(points: [HistoryPoint], now_ms: i64, hours: u64, scale: f64, mut c: ui.canvas.Ctx) {
+    for p in points {
+        let x = chart_x(p.at_ms, now_ms, hours, c.bounds.w)
+        history_stem(mut c, x - 2.0, p.download, scale, 0xfa536e)
+        history_stem(mut c, x + 2.0, p.upload, scale, 0x78b7cb)
+        if !p.failed && valid_speed(p.download).is_none() && valid_speed(p.upload).is_none() {
+            c.line(ui.canvas.Pt { x, y: 75.0 }, ui.canvas.Pt { x, y: 79.0 }, ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0xa0a5b0, 1.0) })
+        }
+        if p.failed {
+            let st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0xa0a5b0, 1.0) }
+            c.line(ui.canvas.Pt { x: x - 2.0, y: 75.0 }, ui.canvas.Pt { x: x + 2.0, y: 79.0 }, st)
+            c.line(ui.canvas.Pt { x: x + 2.0, y: 75.0 }, ui.canvas.Pt { x: x - 2.0, y: 79.0 }, st)
+        }
+    }
+}
+
+priv fn draw_history(points: [HistoryPoint], now_ms: i64, hours: u64, scale: f64, mut v: ui.View<UiMsg>) {
+    let width = std.num.max(1.0, v.width() - 40.0)
+    v.stack("history-chart", ui.Box { h: .Fixed { pt: 80.0 } }) { mut v =>
+        v.canvas("grid", ui.Size { w: width, h: 80.0 }) { mut c, _time =>
+            for i in 0..3 {
+                let y = 6.0 + i.to_f64().to_f32() * 33.0
+                c.line(ui.canvas.Pt { x: 0.0, y }, ui.canvas.Pt { x: width, y }, ui.canvas.StrokeStyle { width: 0.7, ink: ui.Color.from_rgb(0x2b303b, 1.0) })
+            }
+        }
+        v.decorative()
+        // At most 60 * 4 strokes per canvas, including paired failure ticks. No samples dropped.
+        let start = 0u64
+        while start < points.len() {
+            let end = std.num.min(start + 60, points.len())
+            v.stack_ix(start, ui.Box { h: .Fixed { pt: 80.0 } }) { mut v =>
+                v.canvas("samples", ui.Size { w: width, h: 80.0 }) { mut c, _time =>
+                    paint_history(points[start..end], now_ms, hours, scale, mut c)
+                }
+                v.decorative()
+            }
+            start = end
+        }
+    }
+    v.describe(0u8, "${points.len()} explicit tests over ${hours} hours. Ruby download and blue upload stems; missing readings stay absent. Failed tests have a cross; tests without readings have a neutral tick. Open Details for values and timestamps.")
+}

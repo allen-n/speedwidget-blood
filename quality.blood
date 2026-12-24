@@ -1,0 +1,80 @@
+namespace speedwidget
+
+@derive(std.Json)
+pub struct Quality {
+    download_mbps: Option<f64> = .None,
+    upload_mbps: Option<f64> = .None,
+    idle_ms: Option<f64> = .None,
+    rpm: Option<f64> = .None,
+    error: str = "",
+}
+
+priv fn quality_metric(root: std.json.Cursor, key: str, allow_zero: bool, mut error: str) -> Option<f64> fails { std.json.Bad } {
+    let .Some(field) = root.get_field(key)? else { return .None }
+    let number: Option<f64> = try {
+        .Some(field.as_f64()?)
+    } catch { std.json.Bad { .. } => .None }
+    if number is .Some(n) {
+        if std.f64.is_finite(n) && (n > 0.0 || (allow_zero && n == 0.0)) {
+            return .Some(n)
+        }
+    }
+    error = "networkQuality returned invalid $key"
+    .None
+}
+
+/// Parses one native `networkQuality -c` object; throughput is decimal Mbps.
+/// Apple's networkQuality(8) defines base_rtt as idle ms, not loaded responsiveness (RPM).
+pub fn parse_quality(payload: str, exit_status: i64) -> Quality {
+    if payload.len() > 1048576 {
+        return Quality { error: "networkQuality output exceeds one MiB" }
+    }
+    try {
+        let bytes = std.bytes.of_str(payload)
+        let validation = std.json.Cursor.new(bytes)
+        validation.skip_value()?
+        if !validation.at_end() {
+            return Quality { error: "networkQuality returned trailing JSON" }
+        }
+        let root = std.json.Cursor.new(bytes)
+        if root.kind()? != .Object {
+            return Quality { error: "networkQuality returned invalid JSON object" }
+        }
+        let q = Quality {}
+        if quality_metric(root, "dl_throughput", false, mut q.error)? is .Some(n) {
+            q.download_mbps = .Some(n / 1000000.0)
+        }
+        if quality_metric(root, "ul_throughput", false, mut q.error)? is .Some(n) {
+            q.upload_mbps = .Some(n / 1000000.0)
+        }
+        q.idle_ms = quality_metric(root, "base_rtt", true, mut q.error)?
+        q.rpm = quality_metric(root, "responsiveness", false, mut q.error)?
+
+        let domain = root.get_field("error_domain")?
+        let code = root.get_field("error_code")?
+        if code is .Some(field) {
+            let number: Option<f64> = try { .Some(field.as_f64()?) } catch { std.json.Bad { .. } => .None }
+            if number != .Some(0.0) {
+                let name = if domain is .Some(d) { d.as_str() ?? "error" } else { "error" }
+                let description = std.text.from_utf8_slice(field.raw()?) ?? "invalid error code"
+                q.error = "networkQuality: $name ($description)"
+            }
+        }
+        if domain is .Some(field) {
+            let name = field.as_str() ?? "invalid error domain"
+            if !name.is_empty() && q.error.is_empty() {
+                q.error = "networkQuality: $name"
+            }
+        }
+        if exit_status != 0 {
+            if !q.error.is_empty() { q.error.push("; ") }
+            q.error.push("networkQuality exited with status $exit_status")
+        }
+        if q.error.is_empty() && (q.download_mbps.is_none() || q.upload_mbps.is_none()) {
+            q.error = "networkQuality did not return both download and upload throughput"
+        }
+        q
+    } catch {
+        std.json.Bad { .. } => Quality { error: "networkQuality returned invalid JSON" },
+    }
+}

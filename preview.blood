@@ -1,0 +1,35 @@
+namespace speedwidget
+
+/// Explicit fixture-only preview. Never used by the live monitor.
+pub fn preview_dashboard() -> Dashboard {
+    let now = 1800000000000i64
+    let points: Vec<HistoryPoint> = []
+    let downloads = [420.0f64, 475.0, 312.0, 458.0, 482.6]
+    let uploads = [82.0f64, 91.0, 64.0, 87.0, 94.2]
+    let ages = [19800000i64, 17280000i64, 11160000i64, 6120000i64, 480000i64]
+    for i in 0..downloads.len() {
+        points.push(HistoryPoint { at_ms: now - ages[i], download: .Some(downloads[i]), upload: .Some(uploads[i]) })
+    }
+    Dashboard {
+        connection: Connection { pathUp: true, network: "Wi-Fi · 5 GHz", interface: "en0", kind: "Wi-Fi",
+            wifi: .Some(Wifi { rssiDbm: -58, noiseDbm: -94, linkMbps: 866.0, channel: 44, band: "5 GHz" }) },
+        state: .Online, download: .Some(482.6), upload: .Some(94.2), idle_ms: .Some(12.4), rpm: .Some(1248.0),
+        ping_ms: .Some(14.0), last_test_ms: .Some(now - 480000), now_ms: now,
+        points: move points, stability_label: "stable", stability_score: 100,
+        notice: "Preview data only · no network tests are run."
+    }
+}
+
+pub fn render_preview(path: str) -> u8 needs { ui.WindowHost } {
+    let sh = ui.Window.open(396.0, 680.0, "speedwidget-blood preview", .Dark, .Headless {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let w = ui.Scene.open<UiMsg>(512, 396.0, 680.0)
+    let s = preview_dashboard()
+    for _ in 0..3 {
+        w.invalidate()
+        let kind = w.step_host_with(s, mut sh, draw_dashboard)
+        let _ = sh.present_offscreen(mut w, kind, false)
+    }
+    if sh.screenshot(path) { 0 } else { 2 }
+}

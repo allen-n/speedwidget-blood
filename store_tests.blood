@@ -1,0 +1,270 @@
+namespace speedwidget
+
+fn store_test_now() -> i64 { 1736337600000 }
+fn store_test_sample(t: str) -> Sample { Sample { t: t.clone(), state: "online" } }
+fn store_test_event(t: str) -> Event { Event { t: t.clone(), state: "offline", link: "en0" } }
+
+// Exercise failures before and at publication, through the same Fs path as real atomic writes.
+priv layer StoreTestPublicationFailure(fail_rename: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if !fail_rename { fail std.sys.io(.Denied, "staged write") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if fail_rename { fail std.sys.io(.Denied, to.display_safe()) }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "store timestamps round trip fractions offsets and reject invalid dates" {
+    let now = store_test_now()
+    assert timestamp_ms("2025-01-08T12:00:00Z") == .Some(now)
+    assert timestamp_ms("2025-01-08T13:00:00+01:00") == .Some(now)
+    assert timestamp_ms("2025-01-08T12:00:00.123Z") == .Some(now + 123)
+    assert timestamp_ms(iso_time(now + 123)) == .Some(now + 123)
+    assert timestamp_ms("1969-12-31T23:59:59.999999999Z") == .Some(-1)
+    assert timestamp_ms("2025-02-30T12:00:00Z").is_none()
+    assert timestamp_ms("not a date").is_none()
+}
+
+test "store parses legacy defaults without inventing native provenance" {
+    let rows = parse_samples(r#"{"t":"2025-01-08T12:00:00Z","state":"online"}"#, store_test_now())
+    assert rows.len() == 1
+    assert rows[0].rxPeakMbps == 0.0 && rows[0].bytesUsed == 0 && rows[0].link == ""
+    assert rows[0].measurementSource.is_none() && rows[0].pingMs.is_none()
+    assert rows[0].testCompletedAt.is_none() && rows[0].testError.is_none()
+    let events = parse_events(r#"{"t":"2025-01-08T12:00:00Z","state":"noInternet","link":"wifi"}"#, store_test_now())
+    assert events.len() == 1 && events[0].note.is_none() && events[0].testFailed.is_none()
+}
+
+test "store preserves every original camelCase field and explicit provenance" {
+    let now = store_test_now()
+    let sample = Sample {
+        t: iso_time(now), state: "online", rxPeakMbps: 50.0, rxAvgMbps: 20.0,
+        txAvgMbps: 10.0, bytesUsed: 1024, link: "wifi", pingMs: .Some(4.0),
+        burstMbps: .Some(100.0), burstFailed: .Some(false), pingFails: .Some(2),
+        uploadMbps: .Some(30.0), uploadFailed: .Some(true),
+        measurementSource: .Some("networkQuality"), idleLatencyMs: .Some(5.0),
+        responsivenessRpm: .Some(900.0), testCompletedAt: .Some(iso_time(now)),
+        testError: .Some("upload timed out"),
+    }
+    let text = std.json.encode(sample)
+    let rows = parse_samples(text, now)
+    assert rows.len() == 1 && std.json.encode(rows[0]) == text
+    assert rows[0].measurementSource == .Some("networkQuality")
+    assert text.contains("\"testCompletedAt\"") && text.contains("\"rxPeakMbps\"")
+    let unknown = sample.clone()
+    unknown.measurementSource = .Some("legacy")
+    let legacy = parse_samples(std.json.encode(unknown), now)
+    assert legacy.len() == 1 && legacy[0].measurementSource == .Some("legacy")
+}
+
+test "store discards malformed invalid state metrics and timestamps" {
+    let now = store_test_now()
+    let rows = parse_samples("garbage\n{}\n[]\nnull\n{\"t\":false}\n", now)
+    assert rows.is_empty()
+    let base = store_test_sample(iso_time(now))
+    let bad = base.clone()
+    bad.state = "unknown"
+    assert parse_samples(std.json.encode(bad), now).is_empty()
+    bad = base.clone()
+    bad.rxAvgMbps = -1.0
+    assert parse_samples(std.json.encode(bad), now).is_empty()
+    bad = base.clone()
+    bad.uploadMbps = .Some(-1.0)
+    assert parse_samples(std.json.encode(bad), now).is_empty()
+    bad = base.clone()
+    bad.bytesUsed = -1
+    assert parse_samples(std.json.encode(bad), now).is_empty()
+    bad = base.clone()
+    bad.pingFails = .Some(-1)
+    assert parse_samples(std.json.encode(bad), now).is_empty()
+    bad = base.clone()
+    bad.testCompletedAt = .Some("invalid")
+    assert parse_samples(std.json.encode(bad), now).is_empty()
+    bad.testCompletedAt = .Some(iso_time(now + 1))
+    assert parse_samples(std.json.encode(bad), now).is_empty()
+    assert parse_samples(r#"{"t":"2025-01-08T12:00:00Z","state":"online","rxPeakMbps":1e999}"#, now).is_empty()
+    assert parse_samples(std.json.encode(store_test_sample(iso_time(now + 1))), now).is_empty()
+    assert parse_samples(std.json.encode(store_test_sample(iso_time(now - RETENTION_MS - 1))), now).is_empty()
+    assert parse_samples(std.json.encode(store_test_sample(iso_time(now - RETENTION_MS))), now).len() == 1
+    assert parse_events(r#"{"t":"2025-01-08T12:00:00Z","state":"unknown","link":"wifi"}"#, now).is_empty()
+    assert parse_events(std.json.encode(store_test_event(iso_time(now + 1))), now).is_empty()
+}
+
+test "store sorts nanosecond timestamps chronologically and rejects submillisecond future" {
+    let now = store_test_now()
+    let early = store_test_sample("2025-01-08T12:59:59.9991+01:00")
+    let late = store_test_sample("2025-01-08T11:59:59.9999Z")
+    let rows = parse_samples("${std.json.encode(late)}\n${std.json.encode(early)}", now)
+    assert rows.len() == 2 && rows[0].t == early.t && rows[1].t == late.t
+    let future = store_test_sample("2025-01-08T12:00:00.000000001Z")
+    assert parse_samples(std.json.encode(future), now).is_empty()
+}
+
+test "store sorts and dedups full payload without collapsing same minute tests" {
+    let now = store_test_now()
+    let a = store_test_sample(iso_time(now - 60000))
+    a.measurementSource = .Some("networkQuality")
+    a.testCompletedAt = .Some(iso_time(now - 50000))
+    let b = a.clone()
+    b.testCompletedAt = .Some(iso_time(now - 40000))
+    let c = a.clone()
+    c.measurementSource = .None
+    let d = a.clone()
+    d.t = iso_time(now - 59000)
+    let text = "${std.json.encode(d)}\n${std.json.encode(b)}\n${std.json.encode(a)}\n${std.json.encode(c)}\n${std.json.encode(a)}\n"
+    let rows = parse_samples(text, now)
+    assert rows.len() == 4
+    assert rows[0].t == a.t && rows[3].t == d.t
+    let event = store_test_event(iso_time(now))
+    let distinct = event.clone()
+    distinct.note = .Some("sleep: offline")
+    let events = parse_events("${std.json.encode(event)}\n${std.json.encode(distinct)}\n${std.json.encode(event)}", now)
+    assert events.len() == 2
+}
+
+test "store atomic JSONL round trip and missing reads" {
+    provide { std.sys.MemFs } {
+        let now = store_test_now()
+        assert read_samples("/missing", now)?.is_empty()
+        assert read_events("/missing", now)?.is_empty()
+        write_samples("/store", [store_test_sample(iso_time(now))])?
+        write_events("/store", [store_test_event(iso_time(now))])?
+        assert read_samples("/store", now)?.len() == 1
+        assert read_events("/store", now)?.len() == 1
+        assert std.sys.Fs.read_text("/store/history.jsonl")?.ends_with("\n")
+        assert std.sys.Fs.read_text("/store/events.jsonl")?.ends_with("\n")
+    }
+}
+
+test "store lock excludes second writer and releases on close" {
+    provide { std.sys.MemFs } {
+        {
+            let fd = acquire_store_lock("/store")?
+            defer std.sys.Fs.close_quiet(move fd)
+            let blocked = try { let other = acquire_store_lock("/store")?; std.sys.Fs.close(move other)?; false } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => true,
+                _ => ?,
+            }
+            assert blocked
+        }
+        let again = acquire_store_lock("/store")?
+        std.sys.Fs.close(move again)?
+    }
+}
+
+test "store import atomically merges sources preserves originals and ignores settings" {
+    provide { std.sys.MemFs } {
+        let now = store_test_now()
+        let sample = store_test_sample(iso_time(now - 1000))
+        let event = store_test_event(iso_time(now))
+        write_samples("/source", [sample.clone()])?
+        write_events("/source", [event.clone()])?
+        std.sys.write_text("/source/status.json", "private status")?
+        std.sys.write_text("/source/settings.json", "private settings")?
+        let before = std.sys.Fs.read_text("/source/history.jsonl")?
+        let before_events = std.sys.Fs.read_text("/source/events.jsonl")?
+        write_samples("/dest", [store_test_sample(iso_time(now))])?
+        let summary = import_history("/source", "/dest", now)?
+        assert summary.samples == 2 && summary.events == 1
+        assert read_samples("/dest", now)?.len() == 2
+        assert read_events("/dest", now)?.len() == 1
+        let again = import_history("/source", "/dest", now)?
+        assert again.samples == 2 && again.events == 1
+        assert std.sys.Fs.read_text("/source/history.jsonl")? == before
+        assert std.sys.Fs.read_text("/source/events.jsonl")? == before_events
+        assert !std.sys.Fs.exists("/dest/status.json")? && !std.sys.Fs.exists("/dest/settings.json")?
+        // Normal-stream compaction does not erase the additive import snapshot.
+        write_samples("/dest", [])?
+        write_events("/dest", [])?
+        assert read_samples("/dest", now)?.len() == 2
+        assert read_events("/dest", now)?.len() == 1
+        assert read_samples("/dest", now + RETENTION_MS + 1)?.is_empty()
+    }
+}
+
+test "store invalid source self import and held lock never change destination data" {
+    provide { std.sys.MemFs } {
+        let now = store_test_now()
+        write_samples("/dest", [store_test_sample(iso_time(now))])?
+        write_events("/dest", [store_test_event(iso_time(now))])?
+        let before = std.sys.Fs.read_text("/dest/history.jsonl")?
+        let before_events = std.sys.Fs.read_text("/dest/events.jsonl")?
+        assert (try import_history("/absent", "/dest", now)).is_err()
+        assert (try import_history("/dest/.", "/dest", now)).is_err()
+        std.sys.Fs.make_dir_all("/bad")?
+        std.sys.write_text("/bad/history.jsonl", "not JSON\n")?
+        assert (try import_history("/bad", "/dest", now)).is_err()
+        assert !std.sys.Fs.exists("/dest/import.json")?
+        assert std.sys.Fs.read_text("/dest/history.jsonl")? == before
+        assert std.sys.Fs.read_text("/dest/events.jsonl")? == before_events
+        write_samples("/source", [store_test_sample(iso_time(now - 1000))])?
+        let lock = acquire_store_lock("/dest")?
+        defer std.sys.Fs.close_quiet(move lock)
+        assert (try import_history("/source", "/dest", now)).is_err()
+        assert !std.sys.Fs.exists("/dest/import.json")?
+    }
+}
+
+test "store failed publication preserves both streams and prior import bundle" {
+    provide { std.sys.MemFs } {
+        let now = store_test_now()
+        write_samples("/source", [store_test_sample(iso_time(now - 2000))])?
+        write_events("/source", [store_test_event(iso_time(now - 2000))])?
+        write_samples("/dest", [store_test_sample(iso_time(now))])?
+        write_events("/dest", [store_test_event(iso_time(now))])?
+        let _ = import_history("/source", "/dest", now)?
+        let bundle_before = std.sys.Fs.read_text("/dest/import.json")?
+        let samples_before = std.sys.Fs.read_text("/dest/history.jsonl")?
+        let events_before = std.sys.Fs.read_text("/dest/events.jsonl")?
+        write_samples("/source", [store_test_sample(iso_time(now - 1000))])?
+        for fail_rename in [false, true] {
+            provide { StoreTestPublicationFailure(fail_rename) } {
+                assert (try import_history("/source", "/dest", now)).is_err()
+                assert (try write_samples("/dest", [])).is_err()
+                assert (try write_events("/dest", [])).is_err()
+            }
+            assert std.sys.Fs.read_text("/dest/import.json")? == bundle_before
+            assert std.sys.Fs.read_text("/dest/history.jsonl")? == samples_before
+            assert std.sys.Fs.read_text("/dest/events.jsonl")? == events_before
+            assert read_samples("/dest", now)?.len() == 2
+            assert read_events("/dest", now)?.len() == 2
+            // No stale lock or temporary file survives a failed write.
+            assert std.sys.Fs.list("/dest")?.len() == 4
+            let lock = acquire_store_lock("/dest")?
+            std.sys.Fs.close(move lock)?
+        }
+    }
+}
+
+test "store rejects oversized nonregular symlink and invalid utf8 imports before publication" {
+    provide { std.sys.MemFs } {
+        let now = store_test_now()
+        write_samples("/dest", [store_test_sample(iso_time(now))])?
+        std.sys.Fs.make_dir_all("/large")?
+        {
+            let fd = std.sys.Fs.open("/large/history.jsonl", .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, MAX_STORE_FILE_BYTES + 1)?
+        }
+        assert (try import_history("/large", "/dest", now)).is_err()
+        assert (try read_samples("/large", now)).is_err()
+        std.sys.Fs.make_dir_all("/directory/history.jsonl")?
+        assert (try import_history("/directory", "/dest", now)).is_err()
+        std.sys.Fs.make_dir_all("/utf8")?
+        std.sys.Fs.write("/utf8/history.jsonl", [255u8])?
+        assert (try import_history("/utf8", "/dest", now)).is_err()
+        std.sys.Fs.make_dir_all("/link")?
+        std.sys.Fs.symlink("/dest/history.jsonl", "/link/history.jsonl")?
+        assert (try import_history("/link", "/dest", now)).is_err()
+        std.sys.Fs.symlink("/dest", "/alias")?
+        assert (try import_history("/alias", "/dest", now)).is_err()
+        assert !std.sys.Fs.exists("/dest/import.json")?
+        assert read_samples("/dest", now)?.len() == 1
+        std.sys.Fs.remove("/dest/store.lock")?
+        std.sys.Fs.symlink("/dest/history.jsonl", "/dest/store.lock")?
+        assert (try { let fd = acquire_store_lock("/dest")?; std.sys.Fs.close(move fd)? }).is_err()
+    }
+}

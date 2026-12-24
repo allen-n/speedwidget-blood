@@ -1,0 +1,223 @@
+namespace speedwidget
+
+@derive(Copy, Eq)
+pub enum PanelMsg { Toggle, Dismiss, Quit }
+
+@derive(Copy, Eq)
+pub enum LaunchMode { Live, Smoke, Demo }
+
+@derive(Copy)
+pub struct PanelState {
+    visible: bool = false
+    quit: bool = false
+}
+
+pub fn panel_mode() -> ui.SurfaceMode {
+    .FloatingPanel { start_hidden: true, focus: .NonActivating }
+}
+
+pub fn panel_event(mut s: PanelState, msg: PanelMsg) {
+    match msg {
+        .Toggle => s.visible = !s.visible
+        .Dismiss => s.visible = false
+        .Quit => s.quit = true
+    }
+}
+
+fn begin_manual_test(mut m: Monitor, mut job: Option<QualityJob>, now_ms: i64)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if !can_start_test(m) { return }
+    begin_quality(mut m)
+    let executable = std.sys.Env.var("SPEEDWIDGET_BLOOD_NETWORK_QUALITY_EXECUTABLE") ?? "/usr/bin/networkQuality"
+    let attempt = try start_quality_job(executable, 45000000000)
+    match move attempt {
+        .Ok(started) => {
+            let previous = std.mem.replace(mut job, .Some(move started))
+            if move previous is .Some(previous) { cancel_quality_job(move previous) }
+        }
+        .Err(error) => finish_quality(mut m, Quality { error: "Cannot launch networkQuality: ${error.kind.message()} (${error.path})" }, now_ms)?,
+    }
+}
+
+fn native_error() -> str needs { Mac } {
+    let bytes = [0u8; 4096]
+    let count = Mac.last_error(mut bytes)
+    std.text.from_utf8_slice(bytes[..std.num.min(count, bytes.len())]) ?? "Cannot read native service response"
+}
+
+fn handle_controls(mut s: Dashboard, mut m: Monitor, mut job: Option<QualityJob>, now_ms: i64)
+    needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let action = s.action
+    s.action = .None
+    match action {
+        .None => ()
+        .RunTest => {
+            begin_manual_test(mut m, mut job, now_ms)?
+            s.testing = m.metrics.testing
+        }
+        .Login => {
+            s.login = Mac.login_toggle()
+            s.notice = native_error()
+            if s.notice.is_empty() {
+                s.notice = if s.login == 1 { "Open at Login enabled." } else if s.login == 2 { "Approve speedwidget-blood in System Settings → Login Items." } else { "Open at Login disabled." }
+            }
+        }
+        .OpenData => if Mac.open_data(m.dir) == 0 { s.notice = "Could not open the data folder." }
+        .CopyCli => {
+            let executable = std.sys.Process.self_path()?
+            let command = "'${executable.replace("'", "'\"'\"'")}' status"
+            s.notice = if Mac.copy_text(command) != 0 { "Copied the command for this app’s CLI." } else { "Could not write to the clipboard." }
+        }
+        .About => Mac.about()
+    }
+}
+
+priv fn run_host_inner(mode: LaunchMode) -> u8
+    needs { ui.WindowHost, Mac, NetworkHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError } {
+    let smoke = mode == .Smoke
+    let fixture = mode != .Live
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer signals.close()?
+    let start_ms = wall_ms()
+    let start_ns = std.sys.Clock.now()
+    let dir = if fixture { "" } else { data_directory()? }
+    let lock: Option<std.os.Fd> = if fixture { .None } else { .Some(acquire_store_lock(dir)?) }
+    defer { if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+    let m = if fixture { Monitor { dir: "", state_since: start_ms } } else { open_monitor(dir, start_ms, start_ns)? }
+    if Mac.prepare() == 0 { fail std.sys.io(.Invalid, "startup: accessory application initialization failed (policy ${Mac.policy()})") }
+    let sh = ui.Window.open(396.0, 680.0, "speedwidget-blood", .Dark, panel_mode())
+    if !sh.is_open() { fail std.sys.io(.Invalid, "startup: Blood native panel could not be opened") }
+    defer sh.close()
+    if Mac.install() == 0 { fail std.sys.io(.Invalid, "startup: macOS menu-bar status item could not be created") }
+    defer Mac.close()
+    let _ = sh.set_dock_icon_visible(false)
+    if Mac.policy() != 1 { fail std.sys.io(.Invalid, "startup: expected accessory activation policy, got ${Mac.policy()}") }
+    if !fixture { Mac.monitor_start() }
+    defer Mac.monitor_stop()
+    let w = ui.Scene.open<UiMsg>(512, 396.0, 680.0)
+    let s = if fixture { preview_dashboard() } else { Dashboard {} }
+    s.panel.visible = fixture
+    s.login = Mac.login_status()
+    let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    let job: Option<QualityJob> = .None
+    defer { if move job is .Some(active) { cancel_quality_job(move active) } }
+    let active_request: Option<CliRequest> = .None
+    let was_visible = false
+    let next_publish_ns = 0u64
+    let next_requests_ns = 0u64
+    let probe_host = std.sys.Env.var("SPEEDWIDGET_BLOOD_PING_HOST") ?? "mensura.cdn-apple.com"
+    let port = std.sys.Env.var("SPEEDWIDGET_BLOOD_PING_PORT") ?? "443"
+    let port_number = std.num.parse_u64(port) ?? 443
+    let probe_port = if port_number > 0 && port_number <= 65535 { port } else { "443" }
+    while !s.panel.quit {
+        if std.sys.Signals.try_recv(signals)?.is_some() { break }
+        let now_ms = wall_ms()
+        let now_ns = std.sys.Clock.now()
+        let publish_now = false
+        let flags = Mac.events()
+        if flags & 1 != 0 { panel_event(mut s.panel, .Toggle) }
+        if flags & 2 != 0 { panel_event(mut s.panel, .Dismiss) }
+        if !fixture {
+            if flags & 12 != 0 {
+                let times = [0i64, 0i64]
+                let _ = Mac.workspace_times(mut times)
+                handle_workspace_events(mut m, flags, times[0], times[1], now_ms, now_ns)?
+            }
+            tick_monitor(mut m, now_ms, now_ns, probe_host, probe_port)?
+            let pending = std.mem.replace(mut job, .None)
+            if move pending is .Some(active) {
+                let result = poll_quality_job(mut active)
+                if result is .Some(q) {
+                    cancel_quality_job(move active)
+                    finish_quality(mut m, q, now_ms)?
+                    if active_request is .Some(request) {
+                        reply_request(m.dir, request, monitor_status(m, now_ms), m.metrics.error, if m.metrics.error.is_empty() { 0 } else { 1 }, now_ms)?
+                        active_request = .None
+                    }
+                    publish_now = true
+                } else {
+                    let previous = std.mem.replace(mut job, .Some(move active))
+                    if move previous is .Some(previous) { cancel_quality_job(move previous) }
+                }
+            }
+            if now_ns >= next_requests_ns {
+                next_requests_ns = now_ns + 250000000
+                let requests = take_requests(m.dir, now_ms)?
+                for request in requests {
+                    if !can_start_test(m) {
+                        let error = if m.metrics.testing { "networkQuality is already running" } else { "No active network path" }
+                        reply_request(m.dir, request, monitor_status(m, now_ms), error, 1, now_ms)?
+                    } else {
+                        begin_manual_test(mut m, mut job, now_ms)?
+                        if m.metrics.testing { active_request = .Some(request.clone()) }
+                        else { reply_request(m.dir, request, monitor_status(m, now_ms), m.metrics.error, 1, now_ms)? }
+                        publish_now = true
+                    }
+                }
+            }
+            if s.action != .None {
+                handle_controls(mut s, mut m, mut job, now_ms)?
+                publish_now = true
+                w.invalidate()
+            }
+            if publish_now || now_ns >= next_publish_ns {
+                next_publish_ns = now_ns + 2000000000
+                publish_monitor(m, now_ms)?
+                if s.panel.visible {
+                    dashboard_from_monitor(mut s, m, now_ms)
+                    w.invalidate()
+                }
+            }
+        } else if s.action != .None {
+            s.action = .None
+            s.notice = "Preview only — no network tests or settings changes."
+            w.invalidate()
+        }
+        if s.panel.visible != was_visible {
+            if s.panel.visible {
+                if !fixture { dashboard_from_monitor(mut s, m, now_ms) }
+                s.login = Mac.login_status()
+                let xy = [0.0f32, 0.0f32]
+                if Mac.anchor(396.0, 680.0, mut xy) != 0 { let _ = sh.set_panel_origin(xy[0], xy[1]) }
+                w.invalidate()
+            }
+            sh.set_visible(s.panel.visible)
+            Mac.visible(if s.panel.visible { 1 } else { 0 })
+            was_visible = s.panel.visible
+        }
+        let alive = sh.poll_inputs_with(100, mut events, mut w, mut s, ui.OutlineText {}, draw_dashboard, update_dashboard)
+        if !alive { break }
+        if s.panel.visible {
+            let kind = w.step_host_with(s, mut sh, draw_dashboard)
+            let _ = sh.present(mut w, kind, false)
+        }
+        if smoke && std.sys.Clock.now() - start_ns > 1000000000 {
+            let _ = sh.screenshot("build/host-smoke.png")
+            break
+        }
+    }
+    if !fixture {
+        let pending = std.mem.replace(mut job, .None)
+        if move pending is .Some(active) {
+            cancel_quality_job(move active)
+            finish_quality(mut m, Quality { error: "networkQuality cancelled: app quitting" }, wall_ms())?
+        }
+        if active_request is .Some(request) {
+            reply_request(m.dir, request, monitor_status(m, wall_ms()), "App quitting", 1, wall_ms())?
+        }
+        record_event(mut m, "App stopped", false, wall_ms())?
+        publish_monitor(m, wall_ms())?
+    }
+    0
+}
+
+pub fn run_host(mode: LaunchMode) -> u8
+    needs { ui.WindowHost, Mac, NetworkHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    try { run_host_inner(mode)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("speedwidget-blood: ${kind.message()} ($path)")
+            2
+        }
+    }
+}

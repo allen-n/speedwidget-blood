@@ -1,0 +1,345 @@
+namespace speedwidget
+
+pub struct Monitor {
+    dir: str
+    state_since: i64
+    state: Link = .Offline
+    last_event: str = "Starting…"
+    connection: Connection = Connection {}
+    metrics: Metrics = Metrics {}
+    quality_connection: Option<Connection> = .None
+    quality_interrupted: bool = false
+    samples: Vec<Sample> = []
+    events: Vec<Event> = []
+    ping_ms: Option<f64> = .None
+    failures: u64 = 0
+    asleep: bool = false
+    sleep_started_ms: Option<i64> = .None
+    wake_recovering: bool = false
+    wake_deadline_ns: u64 = 0
+    wake_was_online: bool = false
+    probing: bool = false
+    probe_generation: u64 = 0
+    probe_started_ns: u64 = 0
+    next_probe_ns: u64 = 0
+    next_observe_ns: u64 = 0
+    next_minute_ns: u64 = 0
+    counter_at_ns: u64 = 0
+    rx_before: u64 = 0
+    tx_before: u64 = 0
+    rx_peak: f64 = 0.0
+    rx_total: u64 = 0
+    tx_total: u64 = 0
+    traffic_ms: u64 = 0
+    minute_ping: Option<f64> = .None
+    minute_lost: u64 = 0
+    minute_bytes: i64 = 0
+}
+
+pub fn can_start_test(m: Monitor) -> bool { m.connection.pathUp && !m.asleep && !m.metrics.testing }
+
+pub fn begin_quality(mut m: Monitor) {
+    m.quality_connection = .Some(m.connection.clone())
+    m.quality_interrupted = false
+    m.metrics.testing = true
+}
+
+pub fn restore_metrics(rows: [Sample]) -> Metrics {
+    let metrics = Metrics {}
+    let attempts = [row.clone() for row in rows if row.measurementSource == .Some("networkQuality")]
+    attempts.sort_by(|a, b| std.Ord.cmp(timestamp_ms(a.testCompletedAt ?? a.t) ?? 0, timestamp_ms(b.testCompletedAt ?? b.t) ?? 0))
+    for row in attempts {
+        let at = timestamp_ms(row.testCompletedAt ?? row.t) ?? 0
+        apply_quality(mut metrics, Quality {
+            download_mbps: row.burstMbps, upload_mbps: row.uploadMbps,
+            idle_ms: row.idleLatencyMs, rpm: row.responsivenessRpm,
+            error: match row.testError { .Some(text) => text.clone(), .None => if row.burstFailed == .Some(true) { "Previous native test was incomplete" } else { "" } }
+        }, at)
+    }
+    metrics
+}
+
+pub fn open_monitor(dir: str, now_ms: i64, now_ns: u64) -> Monitor needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = read_samples(dir, now_ms)?
+    let events = read_events(dir, now_ms)?
+    let m = Monitor { dir: dir.clone(), state_since: now_ms, metrics: restore_metrics(rows), samples: move rows, events: move events,
+        next_minute_ns: now_ns + 60000000000 }
+    write_samples(dir, m.samples)?
+    write_events(dir, m.events)?
+    m
+}
+
+fn prune_monitor(mut m: Monitor, now_ms: i64) {
+    m.samples = [row.clone() for row in m.samples if (timestamp_ms(row.t) ?? 0) >= now_ms - RETENTION_MS]
+    m.events = [event.clone() for event in m.events if (timestamp_ms(event.t) ?? 0) >= now_ms - RETENTION_MS]
+}
+
+pub fn record_event(mut m: Monitor, text: str, failed_test: bool, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    m.last_event = text.clone()
+    m.events.push(Event { t: iso_time(now_ms), state: link_name(m.state), link: m.connection.network.clone(), note: .Some(text.clone()),
+        testFailed: if failed_test { .Some(true) } else { .None } })
+    prune_monitor(mut m, now_ms)
+    write_events(m.dir, m.events)?
+    let path = std.path.join(m.dir, "widget.log")
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? > 1048576 {
+        std.sys.Fs.truncate(fd, 0)?
+    }
+    std.sys.Fs.write_all(fd, std.bytes.of_str("${iso_time(now_ms)} $text\n"))?
+}
+
+fn transition(mut m: Monitor, next: Link, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if next == m.state { return }
+    let previous = m.state
+    let since = m.state_since
+    m.state = next
+    m.state_since = now_ms
+    let text = if m.wake_recovering {
+        if next == .Online { "sleep: Connection restored after wake" } else { "sleep: Reconnecting after wake" }
+    } else if next == .Online && previous != .Online && since < now_ms {
+        "Back online · previous state since ${iso_time(since)}"
+    } else { link_label(next) }
+    record_event(mut m, text, false, now_ms)?
+}
+
+pub fn monitor_sleep(mut m: Monitor, asleep: bool, now_ms: i64, now_ns: u64) needs { NetworkHost, std.sys.Fs } fails { std.sys.IoError } {
+    if asleep {
+        m.sleep_started_ms = .Some(now_ms)
+        m.wake_was_online = m.state == .Online
+        m.wake_recovering = false
+    } else {
+        if m.state != .Online && m.sleep_started_ms is .Some(started) {
+            m.state_since += std.num.max(0, now_ms - started)
+        }
+        m.sleep_started_ms = .None
+        m.wake_recovering = true
+        m.wake_deadline_ns = now_ns + 15000000000
+    }
+    m.asleep = asleep
+    m.probing = false
+    m.failures = 0
+    m.counter_at_ns = 0
+    m.next_probe_ns = now_ns
+    m.next_observe_ns = now_ns
+    m.next_minute_ns = now_ns + 60000000000
+    m.rx_total = 0
+    m.tx_total = 0
+    m.rx_peak = 0.0
+    m.traffic_ms = 0
+    m.ping_ms = .None
+    m.minute_ping = .None
+    m.minute_lost = 0
+    NetworkHost.probe_cancel()
+    record_event(mut m, if asleep { "sleep: Mac going to sleep" } else { "sleep: Mac woke up" }, false, now_ms)?
+}
+
+pub fn handle_workspace_events(mut m: Monitor, flags: u64, sleep_ms: i64, wake_ms: i64, now_ms: i64, now_ns: u64)
+    needs { NetworkHost, std.sys.Fs } fails { std.sys.IoError } {
+    let slept_at = if sleep_ms > 0 && sleep_ms <= now_ms { sleep_ms } else { now_ms }
+    let woke_at = if wake_ms > 0 && wake_ms <= now_ms { wake_ms } else { now_ms }
+    if flags & 4 != 0 { monitor_sleep(mut m, true, std.num.min(slept_at, if flags & 8 != 0 { woke_at } else { now_ms }), now_ns)? }
+    if flags & 8 != 0 {
+        monitor_sleep(mut m, false, woke_at, now_ns)?
+        m.wake_deadline_ns = now_ns + std.num.max(0, 15000 - (now_ms - woke_at)).to_u64() * 1000000
+    }
+}
+
+fn observe_connection(mut m: Monitor, now_ms: i64, now_ns: u64) needs { NetworkHost, std.sys.Fs } fails { std.sys.IoError } {
+    let c = NetworkHost.observe()?
+    let changed = c.generation != m.connection.generation || c.interface != m.connection.interface || c.gateway != m.connection.gateway
+    if changed {
+        if m.metrics.testing { m.quality_interrupted = true }
+        m.failures = 0
+        m.counter_at_ns = 0
+        m.next_probe_ns = now_ns
+        m.probing = false
+        m.minute_lost = 0
+        m.minute_ping = .None
+        m.ping_ms = .None
+        m.rx_peak = 0.0
+        m.rx_total = 0
+        m.tx_total = 0
+        m.traffic_ms = 0
+        m.next_minute_ns = now_ns + 60000000000
+        // Probe byte accounting is daily/global; unlike quality and traffic, retain it across switches.
+        NetworkHost.probe_cancel()
+    }
+    if c.pathUp && c.countersValid && m.counter_at_ns > 0 && now_ns > m.counter_at_ns {
+        let elapsed = (now_ns - m.counter_at_ns) / 1000000
+        if traffic_mbps(m.rx_before, c.rxBytes, elapsed) is .Some(rate) {
+            m.rx_peak = std.num.max(m.rx_peak, rate)
+            m.rx_total = m.rx_total.saturating_add(c.rxBytes - m.rx_before)
+        }
+        if c.txBytes >= m.tx_before { m.tx_total = m.tx_total.saturating_add(c.txBytes - m.tx_before) }
+        m.traffic_ms = m.traffic_ms.saturating_add(elapsed)
+    }
+    m.counter_at_ns = if c.pathUp && c.countersValid { now_ns } else { 0 }
+    m.rx_before = c.rxBytes
+    m.tx_before = c.txBytes
+    let network_changed = c.pathUp && (changed || !m.connection.pathUp)
+    m.connection = move c
+    if network_changed { record_event(mut m, "network: ${m.connection.network} / ${m.connection.interface}", false, now_ms)? }
+    transition(mut m, next_link(m.state, m.connection.pathUp, .None, m.failures), now_ms)?
+}
+
+fn finish_probe(mut m: Monitor, ok: bool, latency: f64, now_ms: i64, now_ns: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    m.probing = false
+    if ok {
+        m.failures = 0
+        m.ping_ms = .Some(latency)
+        m.minute_ping = .Some(latency)
+    } else {
+        m.failures += 1
+        m.minute_lost += 1
+    }
+    transition(mut m, next_link(m.state, m.connection.pathUp, .Some(ok), m.failures), now_ms)?
+    if ok { m.wake_recovering = false }
+    m.next_probe_ns = now_ns + if m.state == .Online { 60000000000 } else { 10000000000 }
+}
+
+fn close_minute(mut m: Monitor, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let divisor = std.num.max(1, m.traffic_ms).to_f64() * 1000.0
+    m.samples.push(Sample { t: iso_time(now_ms), state: link_name(m.state), link: m.connection.network.clone(),
+        rxPeakMbps: m.rx_peak, rxAvgMbps: m.rx_total.to_f64() * 8.0 / divisor, txAvgMbps: m.tx_total.to_f64() * 8.0 / divisor,
+        bytesUsed: m.minute_bytes, pingMs: m.minute_ping,
+        pingFails: if m.minute_lost > 0 { .Some(m.minute_lost.to_i64()) } else { .None }, measurementSource: .Some("reachability") })
+    m.rx_peak = 0.0
+    m.rx_total = 0
+    m.tx_total = 0
+    m.traffic_ms = 0
+    m.minute_ping = .None
+    m.minute_lost = 0
+    m.minute_bytes = 0
+    prune_monitor(mut m, now_ms)
+    write_samples(m.dir, m.samples)?
+}
+
+/// Passive timers never call the native throughput runner.
+pub fn tick_monitor(mut m: Monitor, now_ms: i64, now_ns: u64, probe_host: str, probe_port: str) needs { NetworkHost, std.sys.Fs } fails { std.sys.IoError } {
+    if m.asleep { return }
+    if NetworkHost.generation() != m.connection.generation { m.next_observe_ns = now_ns }
+    if now_ns >= m.next_observe_ns {
+        m.next_observe_ns = now_ns + 2000000000
+        observe_connection(mut m, now_ms, now_ns)?
+    }
+    if m.probing {
+        let result = NetworkHost.probe_result()
+        if m.probe_generation != m.connection.generation {
+            NetworkHost.probe_cancel()
+            m.probing = false
+            m.next_probe_ns = now_ns
+        } else if result >= 0.0 {
+            finish_probe(mut m, true, result, now_ms, now_ns)?
+        } else if result == -2.0 || now_ns - m.probe_started_ns >= 10000000000 {
+            NetworkHost.probe_cancel()
+            finish_probe(mut m, false, 0.0, now_ms, now_ns)?
+        }
+    }
+    if !m.probing && m.connection.pathUp && now_ns >= m.next_probe_ns {
+        m.next_probe_ns = now_ns + 10000000000
+        if NetworkHost.probe_start(probe_host, probe_port) {
+            m.probing = true
+            m.probe_started_ns = now_ns
+            m.probe_generation = m.connection.generation
+            m.minute_bytes += 250
+        }
+    }
+    if m.wake_recovering && now_ns >= m.wake_deadline_ns {
+        m.wake_recovering = false
+        if m.wake_was_online && m.state != .Online {
+            record_event(mut m, "Connection unavailable after wake recovery period", false, now_ms)?
+        }
+    }
+    if !m.wake_recovering && now_ns >= m.next_minute_ns {
+        m.next_minute_ns = now_ns + 60000000000
+        close_minute(mut m, now_ms)?
+    }
+}
+
+/// Persist every manual completion immediately; passive minute rows never duplicate these metrics.
+pub fn finish_quality(mut m: Monitor, result: Quality, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let origin = std.mem.replace(mut m.quality_connection, .None)
+    let network = match origin { .Some(c) => c.network.clone(), .None => m.connection.network.clone() }
+    // A test spanning an observed network change cannot be attributed to either path.
+    let q = if m.quality_interrupted { Quality { error: "networkQuality interrupted: network changed" } } else { result.clone() }
+    m.quality_interrupted = false
+    apply_quality(mut m.metrics, q, now_ms)
+    m.samples.push(Sample { t: iso_time(now_ms), state: link_name(m.state), link: network,
+        burstMbps: q.download_mbps, uploadMbps: q.upload_mbps, idleLatencyMs: q.idle_ms, responsivenessRpm: q.rpm,
+        measurementSource: .Some("networkQuality"), testCompletedAt: .Some(iso_time(now_ms)),
+        burstFailed: if !q.error.is_empty() { .Some(true) } else { .None },
+        testError: if q.error.is_empty() { .None } else { .Some(q.error.clone()) } })
+    prune_monitor(mut m, now_ms)
+    write_samples(m.dir, m.samples)?
+    record_event(mut m, if q.error.is_empty() { "Manual networkQuality test completed" } else { q.error }, !q.error.is_empty(), now_ms)?
+}
+
+fn local_day(at_ms: i64) -> i64 needs { std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: at_ms * 1000000 }) ?? 0
+    let local_ms = at_ms + offset * 1000
+    let day = local_ms / 86400000
+    if local_ms < 0 && local_ms % 86400000 != 0 { day - 1 } else { day }
+}
+
+pub fn monitor_status(m: Monitor, now_ms: i64) -> Status needs { std.sys.Clock } {
+    let today = local_day(now_ms)
+    let bytes = m.minute_bytes
+    for row in m.samples {
+        if row.bytesUsed == 0 || (row.measurementSource != .Some("networkQuality") && row.measurementSource != .Some("reachability")) { continue }
+        // The offset can change between the sample and now, even on the same local date.
+        if timestamp_ms(row.t) is .Some(at) && local_day(at) == today {
+            bytes += row.bytesUsed
+        }
+    }
+    let files: Map<str, str> = Map.new<str, str>()
+    files.insert("history", std.path.join(m.dir, "history.jsonl"))
+    files.insert("events", std.path.join(m.dir, "events.jsonl"))
+    Status {
+        updatedAt: iso_time(now_ms), state: link_name(m.state), stateSince: iso_time(m.state_since), lastEvent: m.last_event.clone(),
+        network: m.connection.network.clone(), interface: m.connection.interface.clone(), kind: m.connection.kind.clone(),
+        metered: m.connection.metered, iPhoneHotspot: m.connection.iPhoneHotspot, gateway: m.connection.gateway.clone(), wifi: m.connection.wifi.clone(),
+        testing: m.metrics.testing, pingMs: m.ping_ms, burstMbps: m.metrics.download, uploadMbps: m.metrics.upload,
+        burstAt: m.metrics.download_at.map(|move at| iso_time(at)), uploadAt: m.metrics.upload_at.map(|move at| iso_time(at)),
+        idleLatencyMs: m.metrics.idle_ms, responsivenessRpm: m.metrics.rpm,
+        testCompletedAt: m.metrics.completed_at.map(|move at| iso_time(at)),
+        lastFailedTest: if m.metrics.error.is_empty() { .None } else { .Some(m.metrics.error.clone()) },
+        lastFailedTestAt: if m.metrics.error.is_empty() { .None } else { m.metrics.completed_at.map(|move at| iso_time(at)) },
+        reachabilityBytesToday: std.num.max(0, bytes).to_u64(), last6h: window_stats(m.samples, now_ms),
+        stability: .Some(rate_stability(m.samples, m.events, m.state, now_ms)), files: move files
+    }
+}
+
+pub fn publish_monitor(m: Monitor, now_ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let json = std.json.encode(monitor_status(m, now_ms))
+    std.sys.Fs.write_atomic(std.path.join(m.dir, "status.json"), std.bytes.of_str(json))?
+}
+
+pub fn dashboard_from_monitor(mut s: Dashboard, m: Monitor, now_ms: i64) {
+    s.connection = m.connection.clone()
+    s.state = m.state
+    s.download = m.metrics.download
+    s.download_at = m.metrics.download_at
+    s.upload = m.metrics.upload
+    s.upload_at = m.metrics.upload_at
+    s.idle_ms = m.metrics.idle_ms
+    s.rpm = m.metrics.rpm
+    s.ping_ms = m.ping_ms
+    s.last_test_ms = m.metrics.completed_at
+    s.now_ms = now_ms
+    s.testing = m.metrics.testing
+    s.error = m.metrics.error.clone()
+    let wake_notice = "Reconnecting after sleep · brief recovery is not counted as an outage."
+    if m.wake_recovering { s.notice = wake_notice }
+    else if s.notice == wake_notice { s.notice = "" }
+    s.points.clear()
+    for row in m.samples {
+        if row.measurementSource == .Some("networkQuality") {
+            s.points.push(HistoryPoint { at_ms: timestamp_ms(row.testCompletedAt ?? row.t) ?? 0,
+                download: row.burstMbps, upload: row.uploadMbps, failed: row.burstFailed == .Some(true) || row.testError.is_some() })
+        }
+    }
+    let stability = rate_stability(m.samples, m.events, m.state, now_ms)
+    s.stability_label = stability.label
+    s.stability_score = stability.score
+}

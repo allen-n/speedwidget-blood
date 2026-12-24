@@ -1,0 +1,94 @@
+namespace speedwidget
+
+@derive(std.Json)
+pub struct CliRequest { id: str, at_ms: i64 }
+
+@derive(std.Json)
+pub struct CliResponse {
+    id: str,
+    status_json: str,
+    error: str = "",
+    exit_code: u8 = 0,
+    completed_ms: i64,
+}
+
+priv fn ipc_valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 96 { return false }
+    let digit = false
+    for byte in std.bytes.of_str(id) {
+        if byte >= 48 && byte <= 57 { digit = true }
+        else if byte == 45 && digit { digit = false }
+        else { return false }
+    }
+    digit
+}
+
+priv fn ipc_path(dir: str, stream: str, id: str) -> str {
+    std.path.join(std.path.join(dir, stream), "$id.json")
+}
+
+priv fn ipc_read_text(path: str, cap: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, cap)?
+    try { bytes.to_str()? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path) }
+}
+
+/// At most 32 directory entries are inspected per tick. Invalid safe-named files are
+/// unlinked, never recursively removed; only successfully unlinked valid requests launch.
+pub fn take_requests(dir: str, now_ms: i64) -> Vec<CliRequest> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = std.path.join(dir, "requests")
+    let entries = try { std.sys.Fs.list(directory)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        _ => ?,
+    }
+    let requests: Vec<CliRequest> = []
+    let inspected = 0u64
+    for entry in entries {
+        if inspected >= 32 { break }
+        inspected += 1
+        if !entry.name.ends_with(".json") { continue }
+        let id = entry.name[0..entry.name.len() - 5]
+        if !ipc_valid_id(id) || entry.kind == .Dir { continue }
+        let path = ipc_path(dir, "requests", id)
+        let request: Option<CliRequest> = try {
+            .Some(std.json.decode<CliRequest>(ipc_read_text(path, 2048)?)?)
+        } catch { std.sys.IoError { .. } => .None, std.json.Bad { .. } => .None }
+        // remove_os is unlink/rmdir only, unlike Fs.remove's recursive semantics.
+        if (try std.sys.Fs.remove_os(std.path.OsPath.from_str(path))).is_err() { continue }
+        if request is .Some(request) {
+            if request.id == id
+                && request.at_ms >= std.i64.saturating_sub(now_ms, 10000)
+                && request.at_ms <= std.i64.saturating_add(now_ms, 1000) {
+                requests.push(request.clone())
+            }
+        }
+    }
+    requests
+}
+
+pub fn reply_request(dir: str, request: CliRequest, status: Status, error: str, exit_code: u8, now_ms: i64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !ipc_valid_id(request.id) || exit_code > 2 { fail std.sys.io(.Invalid, "CLI response") }
+    let response = CliResponse {
+        id: request.id.clone(), status_json: std.json.encode(status), error: error.clone(), exit_code, completed_ms: now_ms,
+    }
+    let text = std.json.encode(response)
+    if text.len() > 131072 { fail std.sys.io(.Invalid, "CLI response exceeds 128 KiB") }
+    std.sys.Fs.make_dir_all(std.path.join(dir, "responses"))?
+    std.sys.Fs.write_atomic(ipc_path(dir, "responses", request.id), std.bytes.of_str(text))?
+}
+
+priv fn ipc_matching_response(dir: str, request: CliRequest) -> Option<CliResponse> needs { std.sys.Fs } {
+    if !ipc_valid_id(request.id) { return .None }
+    try {
+        let response = std.json.decode<CliResponse>(ipc_read_text(ipc_path(dir, "responses", request.id), 131072)?)?
+        if response.id != request.id || response.exit_code > 2 || response.completed_ms < request.at_ms { return .None }
+        .Some(response)
+    } catch { std.sys.IoError { .. } => .None, std.json.Bad { .. } => .None }
+}
+
+priv fn ipc_cleanup(dir: str, request: CliRequest) needs { std.sys.Fs } {
+    if !ipc_valid_id(request.id) { return }
+    for stream in ["requests", "responses"] {
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(ipc_path(dir, stream, request.id))) ?? ()
+    }
+}

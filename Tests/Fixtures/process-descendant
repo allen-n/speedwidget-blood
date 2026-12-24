@@ -1,0 +1,8 @@
+#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = -c ] && [ "$2" = -M ] && [ "$3" = 30 ] || exit 99
+printf '%s' '{"dl_throughput":125000000,"ul_throughput":25000000}'
+(
+    /bin/sleep 0.4
+    printf '%s' 'escaped process group cleanup' > "${0%/*}/descendant-survived"
+) &
+exit 0

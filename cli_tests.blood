@@ -1,0 +1,194 @@
+namespace speedwidget
+
+// The monitor replies at the atomic publication seam, without a thread or subprocess.
+priv layer CliTestMonitor(exit_code: u8): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(from, to)?
+        let path = to.display_safe()
+        if path.starts_with("/cli/requests/") && path.ends_with(".json") {
+            let request = try { std.json.decode<CliRequest>(ipc_read_text(path, 2048)?)? }
+                catch { std.json.Bad { .. } => fail std.sys.io(.Invalid, path), _ => ? }
+            reply_request("/cli", request, Status { updatedAt: iso_time(0), state: "online", burstMbps: .Some(125.0) },
+                if exit_code == 0 { "" } else { "monitor busy or test failed" }, exit_code, request.at_ms)?
+        }
+    }
+    ..
+}
+
+test "cli parser rejects typos extra arguments and invalid hours without GUI fallback" {
+    assert cli_parse([]).kind == "gui"
+    for flag in ["--host-smoke", "--render", "--demo"] { assert cli_parse([flag.clone()]).kind == "gui" }
+    for flag in ["help", "--help", "-h"] { assert cli_parse([flag.clone()]).kind == "help" }
+    for arg in ["stats", "--onze", "import"] { assert cli_parse([arg.clone()]).kind == "invalid" }
+    assert cli_parse(["status", "extra"]).kind == "invalid"
+    assert cli_parse(["test", "extra"]).kind == "invalid"
+    assert cli_parse(["history"]).hours == 6.0
+    assert cli_parse(["events"]).hours == 24.0
+    assert cli_parse(["history", "0.25"]).hours == 0.25
+    assert cli_parse(["events", "168"]).kind == "events"
+    for hours in ["0", "-1", "168.01", "NaN", "inf", "1e999", "oops"] {
+        assert cli_parse(["history", hours.clone()]).kind == "invalid"
+    }
+}
+
+test "cli freshness rejects absent invalid old and future timestamps at boundaries" {
+    let now = 1736337600000i64
+    assert cli_status_fresh(Status { updatedAt: iso_time(now) }, now)
+    assert cli_status_fresh(Status { updatedAt: iso_time(now - 179999) }, now)
+    assert !cli_status_fresh(Status { updatedAt: iso_time(now - 180000) }, now)
+    assert cli_status_fresh(Status { updatedAt: iso_time(now + 5000) }, now)
+    assert !cli_status_fresh(Status { updatedAt: iso_time(now + 5001) }, now)
+    assert !cli_status_fresh(Status { updatedAt: "invalid" }, now)
+    assert cli_status_fresh(Status { updatedAt: "2025-01-08T11:57:00.000000001Z" }, now)
+    assert !cli_status_fresh(Status { updatedAt: "2025-01-08T12:00:05.000000001Z" }, now)
+}
+
+test "cli data directory uses nonempty override and HOME without creating files" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert (try data_directory()).is_err()
+        std.sys.Env.Test.set("HOME", "/temporary/home")
+        assert data_directory()? == "/temporary/home/Library/Application Support/speedwidget-blood"
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_DIR", "")
+        assert data_directory()? == "/temporary/home/Library/Application Support/speedwidget-blood"
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_DIR", "/isolated/store")
+        assert data_directory()? == "/isolated/store"
+        assert !std.sys.Fs.exists("/isolated/store")?
+    }
+}
+
+test "cli status history and events never spawn and report missing data" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Signals.Test } {
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_DIR", "/cli")
+        assert dispatch_cli([]).is_none()
+        assert dispatch_cli(["sttaus"]) == .Some(2)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage")
+        assert dispatch_cli(["help"]) == .Some(0)
+        assert dispatch_cli(["status"]) == .Some(2)
+        assert dispatch_cli(["history"]) == .Some(2)
+        assert dispatch_cli(["events"]) == .Some(2)
+        std.sys.Fs.make_dir_all("/cli")?
+        std.sys.write_text("/cli/status.json", std.json.encode(Status { updatedAt: iso_time(0) }))?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["status"]) == .Some(0)
+        assert std.json.decode<Status>(std.sys.Stdio.Capture.stdout_text()?)?.updatedAt == iso_time(0)
+        std.sys.Clock.Test.advance(std.time.seconds(180))
+        assert dispatch_cli(["raw"]) == .Some(2)
+        write_samples("/cli", [Sample { t: iso_time(0), state: "online" }])?
+        write_events("/cli", [Event { t: iso_time(0), state: "offline", link: "en0" }])?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["history"]) == .Some(0)
+        assert parse_samples(std.sys.Stdio.Capture.stdout_text()?, wall_ms()).len() == 1
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["events"]) == .Some(0)
+        assert parse_events(std.sys.Stdio.Capture.stdout_text()?, wall_ms()).len() == 1
+        // Process.Test has no native spawn token: an accidental explicit runner would fail these success assertions.
+    }
+}
+
+test "cli status refuses malformed symlink nonregular and oversized files" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Signals.Test } {
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_DIR", "/cli")
+        std.sys.Fs.make_dir_all("/cli")?
+        std.sys.write_text("/cli/status.json", "not JSON")?
+        assert dispatch_cli(["status"]) == .Some(2)
+        std.sys.Fs.remove_os(std.path.OsPath.from_str("/cli/status.json"))?
+        std.sys.write_text("/target", std.json.encode(Status { updatedAt: iso_time(0) }))?
+        std.sys.Fs.symlink("/target", "/cli/status.json")?
+        assert dispatch_cli(["status"]) == .Some(2)
+        std.sys.Fs.remove_os(std.path.OsPath.from_str("/cli/status.json"))?
+        std.sys.Fs.make_dir_all("/cli/status.json")?
+        assert dispatch_cli(["status"]) == .Some(2)
+        std.sys.Fs.remove_os(std.path.OsPath.from_str("/cli/status.json"))?
+        {
+            let fd = std.sys.Fs.open("/cli/status.json", .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, 131073)?
+        }
+        assert dispatch_cli(["status"]) == .Some(2)
+    }
+}
+
+test "cli history imports merge and hours filter retained rows" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Signals.Test } {
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_DIR", "/cli")
+        std.sys.Clock.Test.advance(std.time.seconds(43200))
+        write_samples("/source", [Sample { t: iso_time(0), state: "online" }, Sample { t: iso_time(43200000), state: "online" }])?
+        assert dispatch_cli(["import", "/source"]) == .Some(0)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"samples\":2")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["history"]) == .Some(0)
+        assert parse_samples(std.sys.Stdio.Capture.stdout_text()?, wall_ms()).len() == 1
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["history", "24"]) == .Some(0)
+        assert parse_samples(std.sys.Stdio.Capture.stdout_text()?, wall_ms()).len() == 2
+    }
+}
+
+test "cli test receives monitor result exit code and cleans only its own paths" {
+    for code in [0u8, 1u8, 2u8] {
+        provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Signals.Test } {
+            std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_DIR", "/cli")
+            std.sys.Fs.make_dir_all("/cli/requests")?
+            std.sys.Fs.make_dir_all("/cli/responses")?
+            std.sys.write_text("/cli/status.json", std.json.encode(Status { updatedAt: iso_time(0) }))?
+            std.sys.write_text("/cli/requests/99-99.json", "unrelated request")?
+            std.sys.write_text("/cli/responses/99-99.json", "unrelated response")?
+            provide { CliTestMonitor(code) } { assert dispatch_cli(["test"]) == .Some(code) }
+            let status = std.json.decode<Status>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert status.burstMbps == .Some(125.0)
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty() == (code == 0)
+            assert std.sys.Fs.list("/cli/requests")?.len() == 1
+            assert std.sys.Fs.list("/cli/responses")?.len() == 1
+            assert std.sys.Fs.read_text("/cli/requests/99-99.json")? == "unrelated request"
+            assert std.sys.Fs.read_text("/cli/responses/99-99.json")? == "unrelated response"
+        }
+    }
+}
+
+test "cli test timeout cleans own request and missing or stale monitor never enqueues" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Signals.Test } {
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_DIR", "/cli")
+        assert dispatch_cli(["test"]) == .Some(2)
+        assert !std.sys.Fs.exists("/cli/requests")?
+        std.sys.Fs.make_dir_all("/cli")?
+        std.sys.write_text("/cli/status.json", std.json.encode(Status { updatedAt: iso_time(-180000) }))?
+        assert dispatch_cli(["test"]) == .Some(2)
+        assert !std.sys.Fs.exists("/cli/requests")?
+        std.sys.write_text("/cli/status.json", std.json.encode(Status { updatedAt: iso_time(0) }))?
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_cli(["test"]) == .Some(1)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("timed out")
+        assert std.sys.Fs.list("/cli/requests")?.is_empty()
+    }
+}
+
+test "cli once uses only explicit fake executable and reports success or partial failure" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_NETWORK_QUALITY_EXECUTABLE", "Tests/Fixtures/process-normal")
+        assert dispatch_cli(["--once"]) == .Some(0)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"burstMbps\":125")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_NETWORK_QUALITY_EXECUTABLE", "Tests/Fixtures/process-nonzero")
+        assert dispatch_cli(["--once"]) == .Some(1)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"burstMbps\":125")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"error\"")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_NETWORK_QUALITY_EXECUTABLE", "/no-such-speedwidget-executable")
+        assert dispatch_cli(["--once"]) == .Some(1)
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("could not start")
+    } }
+}
+
+test "cli history and events distinguish empty requested stream from missing stream" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Signals.Test } {
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_DIR", "/cli")
+        write_events("/cli", [])?
+        assert dispatch_cli(["events"]) == .Some(0)
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert dispatch_cli(["history"]) == .Some(2)
+        write_samples("/cli", [])?
+        assert dispatch_cli(["history"]) == .Some(0)
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}

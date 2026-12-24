@@ -1,0 +1,52 @@
+namespace speedwidget
+
+pub struct Metrics {
+    download: Option<f64> = .None
+    download_at: Option<i64> = .None
+    upload: Option<f64> = .None
+    upload_at: Option<i64> = .None
+    idle_ms: Option<f64> = .None
+    rpm: Option<f64> = .None
+    completed_at: Option<i64> = .None
+    error: str = ""
+    testing: bool = false
+}
+
+pub fn apply_quality(mut m: Metrics, q: Quality, at_ms: i64) {
+    if q.download_mbps is .Some(value) {
+        m.download = .Some(value)
+        m.download_at = .Some(at_ms)
+    }
+    if q.upload_mbps is .Some(value) {
+        m.upload = .Some(value)
+        m.upload_at = .Some(at_ms)
+    }
+    m.idle_ms = q.idle_ms
+    m.rpm = q.rpm
+    m.error = q.error.clone()
+    m.completed_at = .Some(at_ms)
+    m.testing = false
+}
+
+@derive(std.Json)
+pub struct OnceResult {
+    source: str = "networkQuality"
+    @std.Json(omit_empty: true)
+    burstMbps: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    uploadMbps: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    idleLatencyMs: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    responsivenessRpm: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    error: Option<str> = .None
+}
+
+pub fn once_json(q: Quality) -> str {
+    std.json.encode(OnceResult {
+        burstMbps: q.download_mbps, uploadMbps: q.upload_mbps,
+        idleLatencyMs: q.idle_ms, responsivenessRpm: q.rpm,
+        error: if q.error.is_empty() { .None } else { .Some(q.error.clone()) }
+    })
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "speedwidget"
+    version: "0.1.0"
+    entry: "speedwidget.main"
+    toolchain: "0.0.22"
+    ffi: .Some { value: Ffi {
+        symbols: ["sw_*"]
+        macos: Link {
+            c_sources: ["native/macos.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "CoreWLAN", "Network", "SystemConfiguration", "ServiceManagement"]
+        }
+    } }
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }]
+}

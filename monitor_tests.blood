@@ -150,6 +150,50 @@ test "tool failure alone never declares an internet outage" {
     }
 }
 
+test "network change interrupts a manual test without relabelling its history" {
+    provide { std.sys.MemFs, SimulatedNetwork(Connection { pathUp: true, network: "B", interface: "en1", generation: 2 }, -1.0) } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        m.connection = Connection { pathUp: true, network: "A", interface: "en0", generation: 1 }
+        m.metrics.download = .Some(100.0)
+        m.metrics.download_at = .Some(500)
+        begin_quality(mut m)
+        observe_connection(mut m, 1500, 100)?
+        finish_quality(mut m, Quality { download_mbps: .Some(900.0), upload_mbps: .Some(200.0) }, 2000)?
+        let rows = read_samples("/monitor", 2500)?
+        assert rows.len() == 1 && rows[0].link == "A"
+        assert rows[0].burstFailed == .Some(true)
+        assert rows[0].burstMbps.is_none() && rows[0].uploadMbps.is_none()
+        assert m.metrics.download == .Some(100.0) && m.metrics.download_at == .Some(500)
+        assert m.metrics.error == "networkQuality interrupted: network changed"
+        assert !m.metrics.testing
+    }
+}
+
+test "manual test on an unchanged network retains valid results and clears its origin" {
+    provide { std.sys.MemFs } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        m.connection = Connection { pathUp: true, network: "A", generation: 1 }
+        begin_quality(mut m)
+        finish_quality(mut m, Quality { download_mbps: .Some(900.0) }, 2000)?
+        assert m.metrics.download == .Some(900.0) && m.metrics.error.is_empty()
+        assert m.quality_connection.is_none() && !m.quality_interrupted
+        assert m.samples[0].link == "A" && m.samples[0].burstFailed.is_none()
+    }
+}
+
+test "returning to the starting network does not validate an interrupted test" {
+    provide { std.sys.MemFs, SimulatedNetwork(Connection { pathUp: true, network: "B", generation: 2 }, -1.0) } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        m.connection = Connection { pathUp: true, network: "A", generation: 1 }
+        begin_quality(mut m)
+        observe_connection(mut m, 1500, 100)?
+        m.connection = Connection { pathUp: true, network: "A", generation: 3 }
+        finish_quality(mut m, Quality { download_mbps: .Some(900.0) }, 2000)?
+        assert m.metrics.download.is_none() && !m.metrics.error.is_empty()
+        assert m.samples[0].link == "A"
+    }
+}
+
 priv layer TransitionClock(change_ms: i64, before: i64, after: i64): std.sys.Clock {
     fn now() -> u64 { 0 }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }

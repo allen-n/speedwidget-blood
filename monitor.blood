@@ -7,6 +7,8 @@ pub struct Monitor {
     last_event: str = "Starting…"
     connection: Connection = Connection {}
     metrics: Metrics = Metrics {}
+    quality_connection: Option<Connection> = .None
+    quality_interrupted: bool = false
     samples: Vec<Sample> = []
     events: Vec<Event> = []
     ping_ms: Option<f64> = .None
@@ -35,6 +37,12 @@ pub struct Monitor {
 }
 
 pub fn can_start_test(m: Monitor) -> bool { m.connection.pathUp && !m.asleep && !m.metrics.testing }
+
+pub fn begin_quality(mut m: Monitor) {
+    m.quality_connection = .Some(m.connection.clone())
+    m.quality_interrupted = false
+    m.metrics.testing = true
+}
 
 pub fn restore_metrics(rows: [Sample]) -> Metrics {
     let metrics = Metrics {}
@@ -141,6 +149,7 @@ fn observe_connection(mut m: Monitor, now_ms: i64, now_ns: u64) needs { NetworkH
     let c = NetworkHost.observe()?
     let changed = c.generation != m.connection.generation || c.interface != m.connection.interface || c.gateway != m.connection.gateway
     if changed {
+        if m.metrics.testing { m.quality_interrupted = true }
         m.failures = 0
         m.counter_at_ns = 0
         m.next_probe_ns = now_ns
@@ -249,9 +258,14 @@ pub fn tick_monitor(mut m: Monitor, now_ms: i64, now_ns: u64, probe_host: str, p
 }
 
 /// Persist every manual completion immediately; passive minute rows never duplicate these metrics.
-pub fn finish_quality(mut m: Monitor, q: Quality, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn finish_quality(mut m: Monitor, result: Quality, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let origin = std.mem.replace(mut m.quality_connection, .None)
+    let network = match origin { .Some(c) => c.network.clone(), .None => m.connection.network.clone() }
+    // A test spanning an observed network change cannot be attributed to either path.
+    let q = if m.quality_interrupted { Quality { error: "networkQuality interrupted: network changed" } } else { result.clone() }
+    m.quality_interrupted = false
     apply_quality(mut m.metrics, q, now_ms)
-    m.samples.push(Sample { t: iso_time(now_ms), state: link_name(m.state), link: m.connection.network.clone(),
+    m.samples.push(Sample { t: iso_time(now_ms), state: link_name(m.state), link: network,
         burstMbps: q.download_mbps, uploadMbps: q.upload_mbps, idleLatencyMs: q.idle_ms, responsivenessRpm: q.rpm,
         measurementSource: .Some("networkQuality"), testCompletedAt: .Some(iso_time(now_ms)),
         burstFailed: if !q.error.is_empty() { .Some(true) } else { .None },

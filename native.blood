@@ -1,0 +1,51 @@
+namespace speedwidget
+
+/// OS-only boundary. All measurement interpretation, state and rendering stay in Blood.
+extern service Mac {
+    fn prepare() -> u64 = "sw_prepare"
+    fn install() -> u64 = "sw_status_install"
+    fn close() = "sw_status_close"
+    fn events() -> u64 = "sw_status_events"
+    fn workspace_times(mut times: [i64]) -> u64 = "sw_workspace_times"
+    fn anchor(w: f32, h: f32, mut xy: [f32]) -> u64 = "sw_status_anchor"
+    fn visible(shown: u64) = "sw_status_visible"
+    fn policy() -> i64 = "sw_activation_policy"
+    fn monitor_start() = "sw_monitor_start"
+    fn monitor_stop() = "sw_monitor_stop"
+    fn observe(mut json: [u8]) -> u64 = "sw_observe"
+    fn generation() -> u64 = "sw_path_generation"
+    fn probe_start(host: [u8], port: [u8]) -> u64 = "sw_probe_start"
+    fn probe_result() -> f64 = "sw_probe_result"
+    fn probe_cancel() = "sw_probe_cancel"
+    fn login_status() -> i64 = "sw_login_status"
+    fn login_toggle() -> i64 = "sw_login_toggle"
+    fn last_error(mut text: [u8]) -> u64 = "sw_last_error"
+    fn open_data(path: [u8]) -> u64 = "sw_open_data"
+    fn copy_text(text: [u8]) -> u64 = "sw_copy_text"
+    fn about() = "sw_about"
+}
+
+/// Testable network observations over the native host boundary.
+pub service NetworkHost default SystemNetwork {
+    fn observe() -> Connection fails { std.sys.IoError }
+    fn generation() -> u64
+    fn probe_start(host: str, port: str) -> bool
+    fn probe_result() -> f64
+    fn probe_cancel()
+}
+
+pub layer SystemNetwork: NetworkHost needs { Mac } {
+    fn observe() -> Connection fails { std.sys.IoError } {
+        let bytes = [0u8; 8192]
+        let count = Mac.observe(mut bytes)
+        if count == 0 || count > bytes.len() { fail std.sys.io(.Invalid, "local connection observation") }
+        try { std.json.decode<Connection>(std.text.from_utf8_slice(bytes[..count])?)? } catch {
+            std.Malformed { .. } => fail std.sys.io(.Invalid, "local connection observation UTF-8"),
+            std.json.Bad { .. } => fail std.sys.io(.Invalid, "local connection observation JSON"),
+        }
+    }
+    fn generation() -> u64 { Mac.generation() }
+    fn probe_start(host: str, port: str) -> bool { Mac.probe_start(host, port) != 0 }
+    fn probe_result() -> f64 { Mac.probe_result() }
+    fn probe_cancel() { Mac.probe_cancel() }
+}

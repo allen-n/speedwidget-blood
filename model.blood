@@ -1,0 +1,68 @@
+namespace speedwidget
+
+@derive(Copy, Eq)
+pub enum Link { Offline, NoInternet, Online }
+
+pub fn next_link(current: Link, path_up: bool, probe_ok: Option<bool>, failures: u64) -> Link {
+    if !path_up { return .Offline }
+    match probe_ok {
+        .Some(true) => .Online
+        .Some(false) => if failures >= 2 || current == .Offline { .NoInternet } else { current }
+        .None => current
+    }
+}
+
+pub fn link_name(state: Link) -> str {
+    match state { .Offline => "offline", .NoInternet => "noInternet", .Online => "online" }
+}
+
+pub fn link_label(state: Link) -> str {
+    match state { .Offline => "Offline", .NoInternet => "No internet", .Online => "Online" }
+}
+
+/// A decreasing counter is a reset, not a multi-gigabyte transfer.
+pub fn traffic_mbps(before: u64, after: u64, elapsed_ms: u64) -> Option<f64> {
+    if after < before || elapsed_ms == 0 { return .None }
+    .Some((after - before).to_f64() * 8.0 / elapsed_ms.to_f64() / 1000.0)
+}
+
+pub fn decimal(n: Option<f64>, places: u64) -> str {
+    let .Some(value) = n else { return "—" }
+    if !(value >= 0.0 && value < 1000000000000.0) { return "—" }
+    if places == 0 { return "${(value + 0.5).to_u64()}" }
+    let scaled = (value * 10.0 + 0.5).to_u64()
+    "${scaled / 10}.${scaled % 10}"
+}
+
+pub fn age_text(at_ms: i64, now_ms: i64) -> str {
+    let seconds = std.num.max(0, now_ms - at_ms) / 1000
+    if seconds < 60 { return "${seconds}s ago" }
+    if seconds < 3600 { return "${seconds / 60}m ago" }
+    if seconds < 86400 { return "${seconds / 3600}h ago" }
+    "${seconds / 86400}d ago"
+}
+
+@derive(std.Json)
+pub struct Wifi {
+    rssiDbm: i64 = 0
+    noiseDbm: i64 = 0
+    linkMbps: f64 = 0.0
+    channel: i64 = 0
+    band: str = "Wi-Fi"
+}
+
+@derive(std.Json)
+pub struct Connection {
+    pathUp: bool = false
+    network: str = "Offline"
+    interface: str = "?"
+    kind: str = "offline"
+    metered: bool = false
+    iPhoneHotspot: bool = false
+    gateway: str = ""
+    wifi: Option<Wifi> = .None
+    rxBytes: u64 = 0
+    txBytes: u64 = 0
+    countersValid: bool = false
+    generation: u64 = 0
+}

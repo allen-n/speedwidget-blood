@@ -1,0 +1,25 @@
+namespace speedwidget
+
+test "link keeps one probe failure from declaring an outage" {
+    assert next_link(.Online, true, .Some(false), 1) == .Online
+    assert next_link(.Online, true, .Some(false), 2) == .NoInternet
+    assert next_link(.Offline, true, .Some(false), 1) == .NoInternet
+    assert next_link(.NoInternet, true, .Some(true), 0) == .Online
+    assert next_link(.Online, false, .None, 0) == .Offline
+}
+
+test "traffic counter resets and interface changes do not invent throughput" {
+    assert traffic_mbps(2000, 1000, 2000) is .None
+    assert traffic_mbps(1000, 2000, 0) is .None
+    assert traffic_mbps(0, 1000000, 2000) == .Some(4.0)
+    assert traffic_mbps(4294967000, 4294969000, 2000) == .Some(0.008)
+    assert traffic_mbps(4294969000, 400, 2000) is .None
+}
+
+test "format missing metrics and decimal Mbps" {
+    assert decimal(.None, 1) == "—"
+    assert decimal(.Some(482.64), 1) == "482.6"
+    assert decimal(.Some(1248.0), 0) == "1248"
+    assert age_text(0, 8000) == "8s ago"
+    assert age_text(0, 480000) == "8m ago"
+}

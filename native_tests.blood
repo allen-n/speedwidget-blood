@@ -1,0 +1,22 @@
+namespace speedwidget
+
+test "native local observation has no fabricated measurements" {
+    provide { Mac } {
+        let bytes = [0u8; 8192]
+        let count = Mac.observe(mut bytes)
+        assert count > 0 && count <= bytes.len()
+        let text = std.text.from_utf8_slice(bytes[..count])?
+        let connection = std.json.decode<Connection>(text)?
+        assert connection.interface.len() > 0
+        assert !text.contains("burstMbps") && !text.contains("pingMs")
+    }
+}
+
+test "invalid probe arguments do not start a network connection" {
+    provide { Mac } {
+        assert Mac.probe_start(b"", b"443") == 0
+        assert Mac.probe_start(b"localhost\0suffix", b"443") == 0
+        assert Mac.probe_result() == -1.0
+        Mac.probe_cancel()
+    }
+}

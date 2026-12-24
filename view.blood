@@ -1,0 +1,254 @@
+namespace speedwidget
+
+@derive(Copy, Eq)
+pub enum UiAction { None, RunTest, Login, OpenData, CopyCli, About }
+
+@derive(Copy, Eq)
+pub enum UiMsg { RunTest, Range(u64), Details, Settings, Login, OpenData, CopyCli, About, Dismiss, Quit }
+
+@derive(Copy)
+pub struct HistoryPoint {
+    at_ms: i64
+    download: Option<f64> = .None
+    upload: Option<f64> = .None
+    failed: bool = false
+}
+
+pub struct Dashboard {
+    panel: PanelState = PanelState {}
+    connection: Connection = Connection {}
+    state: Link = .Offline
+    download: Option<f64> = .None
+    upload: Option<f64> = .None
+    idle_ms: Option<f64> = .None
+    rpm: Option<f64> = .None
+    ping_ms: Option<f64> = .None
+    last_test_ms: Option<i64> = .None
+    now_ms: i64 = 0
+    testing: bool = false
+    error: str = ""
+    notice: str = ""
+    points: Vec<HistoryPoint> = []
+    history_hours: u64 = 6
+    details: bool = false
+    settings: bool = false
+    login: i64 = -1
+    stability_label: str = "Gathering history"
+    stability_score: i64 = 100
+    action: UiAction = .None
+}
+
+pub fn update_dashboard(mut s: Dashboard, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
+    match msg {
+        .RunTest => if s.connection.pathUp && !s.testing { s.action = .RunTest }
+        .Range(hours) => if hours == 1 || hours == 6 || hours == 24 { s.history_hours = hours }
+        .Details => s.details = !s.details
+        .Settings => s.settings = !s.settings
+        .Login => s.action = .Login
+        .OpenData => s.action = .OpenData
+        .CopyCli => s.action = .CopyCli
+        .About => s.action = .About
+        .Dismiss => s.panel.visible = false
+        .Quit => s.panel.quit = true
+    }
+    move cmds
+}
+
+/// Preserve explicit samples, including missing metrics and failures; never resample a gap.
+/// Future timestamps are excluded and the cutoff is inclusive. Unsupported ranges are empty.
+pub fn chart_points(points: [HistoryPoint], now_ms: i64, hours: u64) -> Vec<HistoryPoint> {
+    let out: Vec<HistoryPoint> = []
+    if hours != 1 && hours != 6 && hours != 24 { return out }
+    let cutoff = now_ms.saturating_sub(hours.to_i64() * 3600000)
+    for p in points {
+        if p.at_ms >= cutoff && p.at_ms <= now_ms {
+            out.push(HistoryPoint { at_ms: p.at_ms, download: p.download, upload: p.upload, failed: p.failed })
+        }
+    }
+    out.sort_by(|a, b| { if a.at_ms < b.at_ms { .Less } else if a.at_ms > b.at_ms { .Greater } else { .Equal } })
+    out
+}
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn type_style(mut v: ui.View<UiMsg>, pt: f32, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink(rgb)), font: ui.Font { size_pt: pt } })
+}
+
+priv fn quiet_button(mut v: ui.View<UiMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ink(0x1b2029)), hover_bg: .Some(ink(0x2b303b)),
+        color: .Some(ink(0xeeeef1)), radius: 6.0,
+        pad: ui.Insets { left: 9.0, right: 9.0, top: 6.0, bottom: 6.0 },
+        font: ui.Font { size_pt: 11.0 }
+    })
+}
+
+priv fn divider(mut v: ui.View<UiMsg>, key: str) {
+    let line = v.style(ui.Style { bg: .Some(ink(0x2b303b)) })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: line })
+    v.decorative()
+}
+
+priv fn range_button(mut v: ui.View<UiMsg>, key: str, hours: u64, selected: u64) {
+    let st = v.style(ui.Style {
+        bg: .Some(ink(if hours == selected { 0x2b303b } else { 0x101319 })),
+        hover_bg: .Some(ink(0x343844)), color: .Some(ink(if hours == selected { 0xeeeef1 } else { 0xa0a5b0 })),
+        radius: 5.0, pad: ui.Insets.all(5.0), font: ui.Font { size_pt: 11.0 }
+    })
+    v.button_styled(key, "${hours}h", st, .Range(hours))
+    v.describe(if hours == selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "History range")
+}
+
+priv fn draw_details(s: Dashboard, points: [HistoryPoint], mut v: ui.View<UiMsg>) {
+    let text = type_style(mut v, 12.0, 0xeeeef1)
+    let muted = type_style(mut v, 11.0, 0xa0a5b0)
+    divider(mut v, "details-line")
+    v.text("radio-title", "Connection details", text)
+    v.text("interface", "${s.connection.kind} / ${s.connection.interface}", muted)
+    if !s.connection.gateway.is_empty() { v.text("gateway", "Gateway ${s.connection.gateway}", muted) }
+    if s.connection.wifi is .Some(wifi) {
+        v.text("band", "${wifi.band} · channel ${wifi.channel}", muted)
+        v.text("signal", "Signal ${wifi.rssiDbm} dBm · noise ${wifi.noiseDbm} dBm", muted)
+        v.text("link-rate", "Radio link ${decimal(.Some(wifi.linkMbps), 0)} Mbps · not internet speed", muted)
+    } else {
+        v.text("no-radio", "Wi-Fi radio details unavailable", muted)
+    }
+    v.text("stability", "Stability · ${s.stability_label}", text)
+    if s.stability_label != "Gathering history" {
+        v.text("stability-score", "${s.stability_score}/100 · background reachability, not speed", muted)
+    }
+    v.text("history-log-title", "Explicit test log · ${s.history_hours}h", text)
+    for i in 0..points.len() {
+        let p = points[i]
+        v.col_ix(i, ui.Box { gap: 3.0 }) { mut v =>
+            v.text("time", "${age_text(p.at_ms, s.now_ms)} · ${p.at_ms} ms", muted)
+            v.text("reading", "↓ ${decimal(p.download, 1)} / ↑ ${decimal(p.upload, 1)} Mbps${if p.failed { " · failed" } else { "" }}", text)
+        }
+    }
+}
+
+priv fn draw_settings(s: Dashboard, mut v: ui.View<UiMsg>) {
+    let button = quiet_button(mut v)
+    let muted = type_style(mut v, 11.0, 0xa0a5b0)
+    divider(mut v, "settings-line")
+    let login_label = if s.login == 1 { "Open at Login · On" } else if s.login == 0 { "Open at Login · Off" } else { "Open at Login · Check / configure" }
+    v.button_box("login", login_label, .Fill, .Hug, button, .Login)
+    if s.login == 0 || s.login == 1 { v.describe_switch(s.login == 1) }
+    v.button_box("data", "Show Data Folder", .Fill, .Hug, button, .OpenData)
+    v.button_box("cli", "Copy CLI Command", .Fill, .Hug, button, .CopyCli)
+    v.row("settings-bottom", ui.Box { gap: 8.0 }) { mut v =>
+        v.button_styled("about", "About", button, .About)
+        v.button_styled("quit", "Quit speedwidget", button, .Quit)
+    }
+    v.text("shortcuts", "⌘T  Run test     Esc  Dismiss     ⌘Q  Quit", muted)
+}
+
+pub fn draw_dashboard(s: Dashboard, mut v: ui.View<UiMsg>) {
+    let text = type_style(mut v, 13.0, 0xeeeef1)
+    let muted = type_style(mut v, 11.0, 0xa0a5b0)
+    let blue = type_style(mut v, 14.0, 0x78b7cb)
+    let large = type_style(mut v, 53.0, 0xeeeef1)
+    let stat = type_style(mut v, 20.0, 0xeeeef1)
+    let button = quiet_button(mut v)
+    let root = v.style(ui.Style { bg: .Some(ink(0x101319)), radius: 16.0, clip_children: true, pad: ui.Insets.all(20.0) })
+    let points = chart_points(s.points, s.now_ms, s.history_hours)
+    v.scroll("dashboard", ui.Box { h: .Fill, style: root, gap: 8.0 }) { mut v =>
+        v.row("header", ui.Box { align: .Center }) { mut v =>
+            v.text("brand", "speedwidget", text)
+            v.space()
+            v.text("status", link_label(s.state), if s.state == .Online { blue } else { muted })
+        }
+        v.text_box("network", if s.connection.pathUp { "${s.connection.network} / ${s.connection.interface}" } else if s.last_test_ms.is_some() { "No active network · last results retained" } else { "No active network" }, .Fill, .Hug, muted)
+        v.row("hero", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            v.col("measurements", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                v.text("download-label", "↓ LAST DOWNLOAD", muted)
+                v.row("download", ui.Box { gap: 6.0, align: .End }) { mut v =>
+                    v.text("value", decimal(s.download, 1), large)
+                    v.text("unit", "Mbps", muted)
+                }
+                v.text("upload", "↑ ${decimal(s.upload, 1)} Mbps upload", blue)
+            }
+            v.canvas("terrain", ui.Size { w: 112.0, h: 112.0 }) { mut c, _time => paint_terrain(mut c) }
+            v.decorative()
+        }
+        divider(mut v, "stats-line")
+        v.row("stats", ui.Box { gap: 18.0 }) { mut v =>
+            v.col("idle", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("value", "${decimal(s.idle_ms, 1)} ms", stat)
+                v.text("label", "Idle latency", muted)
+            }
+            v.col("rpm", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("value", "${decimal(s.rpm, 0)} RPM", stat)
+                v.text("label", "Responsiveness · higher is better", muted)
+            }
+        }
+        divider(mut v, "history-line")
+        v.row("history-header", ui.Box { align: .Center }) { mut v =>
+            v.text("title", "SPEED HISTORY", muted)
+            v.space()
+            range_button(mut v, "one", 1, s.history_hours)
+            range_button(mut v, "six", 6, s.history_hours)
+            range_button(mut v, "day", 24, s.history_hours)
+        }
+        let scale = chart_scale(points)
+        v.text("chart-scale", "${decimal(.Some(scale), 0)} Mbps", muted)
+        draw_history(points, s.now_ms, s.history_hours, scale, mut v)
+        v.row("time-axis", ui.Box {}) { mut v =>
+            v.text("start", "${s.history_hours}h ago", muted)
+            v.space()
+            v.text("end", "now", muted)
+        }
+        v.row("legend", ui.Box { gap: 8.0 }) { mut v =>
+            v.text("down", "↓ Download", type_style(mut v, 11.0, 0xfa536e))
+            v.text("up", "↑ Upload", type_style(mut v, 11.0, 0x78b7cb))
+            v.space()
+            v.text("count", "${points.len()} explicit tests", muted)
+        }
+        if points.is_empty() {
+            v.text("empty", "No tests in this range. Gaps stay gaps.", muted)
+        } else {
+            let failed = 0u64
+            let incomplete = 0u64
+            for p in points {
+                if p.failed { failed = failed + 1 }
+                if valid_speed(p.download).is_none() || valid_speed(p.upload).is_none() { incomplete = incomplete + 1 }
+            }
+            if failed > 0 || incomplete > 0 {
+                v.text("chart-gaps", "${failed} failed (×) · ${incomplete} incomplete · missing ≠ zero", muted)
+            }
+        }
+        divider(mut v, "test-line")
+        v.text("last-test", match s.last_test_ms { .Some(at) => "Last tested ${age_text(at, s.now_ms)} · Apple networkQuality", .None => "No tests yet · Apple networkQuality" }, muted)
+        let can_test = s.connection.pathUp && !s.testing
+        let run = v.style(ui.Style {
+            bg: .Some(ink(if can_test { 0xe64c66 } else { 0x33303a })), hover_bg: .Some(ink(if can_test { 0xfa536e } else { 0x33303a })),
+            color: .Some(ink(0xeeeef1)), radius: 7.0, font: ui.Font { size_pt: 13.0 }, pad: ui.Insets.all(11.0)
+        })
+        v.button_box("run-test", if s.testing { "Testing… previous results shown" } else if !s.connection.pathUp { "Connect to run a test" } else { "Run network quality test  ↗" }, .Fill, .Hug, run, .RunTest)
+        if !can_test { v.describe(ui.DISABLED, if s.testing { "A test is already running" } else { "No active network path" }) }
+        v.text("bandwidth-warning", if s.connection.metered || s.connection.iPhoneHotspot { "Metered / hotspot · data-heavy, full-bandwidth test" } else { "Data-heavy · uses your connection’s full bandwidth" }, muted)
+        if !s.error.is_empty() {
+            v.text_box("error", "Test failed: ${s.error}", .Fill, .Hug, type_style(mut v, 12.0, 0xfa536e))
+        } else if !s.notice.is_empty() {
+            v.text_box("notice", s.notice, .Fill, .Hug, muted)
+        } else {
+            v.text_box("notice", if !s.connection.pathUp { "Offline now. History is not a live speed reading." } else { "No automatic full tests. Run one when you choose." }, .Fill, .Hug, muted)
+        }
+        divider(mut v, "footer-line")
+        v.text("reachability", "Reachability ${decimal(s.ping_ms, 0)} ms · separate background probe", muted)
+        v.row("footer", ui.Box { gap: 8.0 }) { mut v =>
+            v.button_styled("details", if s.details { "Details −" } else { "Details +" }, button, .Details)
+            v.describe(if s.details { ui.EXPANDED } else { 0u8 }, "Radio, stability and explicit test log")
+            v.button_styled("settings", if s.settings { "Settings −" } else { "Settings +" }, button, .Settings)
+            v.describe(if s.settings { ui.EXPANDED } else { 0u8 }, "App controls")
+            v.space()
+            v.button_styled("dismiss", "Close", button, .Dismiss)
+        }
+        if s.details { draw_details(s, points, mut v) }
+        if s.settings { draw_settings(s, mut v) }
+    }
+    v.key(.Escape, ui.Mods {}, .Dismiss)
+    v.key(.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+    v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .RunTest)
+}

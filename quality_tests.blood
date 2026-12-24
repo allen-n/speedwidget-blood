@@ -1,0 +1,167 @@
+namespace speedwidget
+
+priv fn quality_complete_payload() -> str {
+    r#"{"dl_throughput":125000000,"ul_throughput":25000000,"base_rtt":24.5,"responsiveness":1200}"#
+}
+
+test "quality converts native bits per second to decimal Mbps" {
+    let q = parse_quality(quality_complete_payload(), 0)
+    assert q.download_mbps == .Some(125.0)
+    assert q.upload_mbps == .Some(25.0)
+    assert q.idle_ms == .Some(24.5)
+    assert q.rpm == .Some(1200.0)
+    assert q.error.is_empty()
+}
+
+test "quality retains fractional throughput and accepts exponent notation" {
+    let q = parse_quality(r#"{"dl_throughput":1500000.5,"ul_throughput":2.5e6}"#, 0)
+    assert q.download_mbps == .Some(1.5000005)
+    assert q.upload_mbps == .Some(2.5)
+    assert q.error.is_empty()
+}
+
+test "quality separates idle latency from responsiveness and reachability" {
+    let q = parse_quality(r#"{"dl_throughput":1000000,"ul_throughput":2000000,"responsiveness":600,"reachability":12,"lud_foreign_h2_req_resp":99}"#, 0)
+    assert q.idle_ms.is_none()
+    assert q.rpm == .Some(600.0)
+    assert q.error.is_empty()
+    let idle = parse_quality(r#"{"dl_throughput":1000000,"ul_throughput":2000000,"base_rtt":0}"#, 0)
+    assert idle.idle_ms == .Some(0.0)
+    assert idle.rpm.is_none()
+    assert idle.error.is_empty()
+}
+
+test "quality reports empty and single direction output as incomplete" {
+    let empty = parse_quality("{}", 0)
+    assert !empty.error.is_empty()
+    assert empty.download_mbps.is_none()
+    assert empty.upload_mbps.is_none()
+    let download = parse_quality(r#"{"dl_throughput":125000000}"#, 0)
+    assert download.download_mbps == .Some(125.0)
+    assert download.upload_mbps.is_none()
+    assert !download.error.is_empty()
+    let upload = parse_quality(r#"{"ul_throughput":25000000}"#, 0)
+    assert upload.download_mbps.is_none()
+    assert upload.upload_mbps == .Some(25.0)
+    assert !upload.error.is_empty()
+}
+
+test "quality preserves measurements on nonzero process exit" {
+    let q = parse_quality(quality_complete_payload(), 9)
+    assert q.download_mbps == .Some(125.0)
+    assert q.upload_mbps == .Some(25.0)
+    assert q.idle_ms == .Some(24.5)
+    assert q.rpm == .Some(1200.0)
+    assert q.error.contains("9")
+}
+
+test "quality recognizes tool errors at exit zero and preserves partial data" {
+    let q = parse_quality(r#"{"error_code":42,"error_domain":"test","dl_throughput":125000000}"#, 0)
+    assert q.download_mbps == .Some(125.0)
+    assert q.error.contains("test")
+    assert q.error.contains("42")
+}
+
+test "quality recognizes standalone error domain and invalid error codes" {
+    for field in [r#""error_domain":"NetworkQualityErrorDomain""#, r#""error_code":"42""#, r#""error_code":true"#, r#""error_code":null"#, r#""error_code":{}"#] {
+        let payload = "{\"dl_throughput\":1000000,\"ul_throughput\":2000000,$field}"
+        let q = parse_quality(payload, 0)
+        assert q.download_mbps == .Some(1.0)
+        assert q.upload_mbps == .Some(2.0)
+        assert !q.error.is_empty()
+    }
+    let ok = parse_quality(r#"{"dl_throughput":1000000,"ul_throughput":2000000,"error_code":0}"#, 0)
+    assert ok.error.is_empty()
+}
+
+test "quality rejects invalid numeric types without discarding valid upload" {
+    for invalid in ["true", "false", "null", "\"125000000\"", "[]", "{}", "-1", "0", "1e999"] {
+        let payload = "{\"dl_throughput\":$invalid,\"ul_throughput\":25000000}"
+        let q = parse_quality(payload, 0)
+        assert q.download_mbps.is_none()
+        assert q.upload_mbps == .Some(25.0)
+        assert !q.error.is_empty()
+    }
+}
+
+test "quality rejects invalid upload without discarding valid download" {
+    for invalid in ["true", "false", "null", "\"25000000\"", "[]", "{}", "-1", "0", "1e999"] {
+        let payload = "{\"dl_throughput\":125000000,\"ul_throughput\":$invalid}"
+        let q = parse_quality(payload, 0)
+        assert q.download_mbps == .Some(125.0)
+        assert q.upload_mbps.is_none()
+        assert !q.error.is_empty()
+    }
+}
+
+test "quality rejects invalid optional metrics while preserving directional results" {
+    for key in ["base_rtt", "responsiveness"] {
+        for invalid in ["true", "null", "\"24\"", "[]", "{}", "-1", "1e999"] {
+            let payload = "{\"dl_throughput\":125000000,\"ul_throughput\":25000000,\"$key\":$invalid}"
+            let q = parse_quality(payload, 0)
+            assert q.download_mbps == .Some(125.0)
+            assert q.upload_mbps == .Some(25.0)
+            assert q.idle_ms.is_none()
+            assert q.rpm.is_none()
+            assert !q.error.is_empty()
+        }
+    }
+    let zero = parse_quality(r#"{"dl_throughput":1000000,"ul_throughput":2000000,"responsiveness":0}"#, 0)
+    assert zero.rpm.is_none()
+    assert !zero.error.is_empty()
+}
+
+test "quality rejects malformed nonobject and trailing JSON" {
+    for payload in ["", "not JSON", "[]", "null", "true", "42", "\"text\"", "{", "{} {}", "{} trailing", "{\"dl_throughput\":1,}", "{\"dl_throughput\":NaN}", "{\"ul_throughput\":Infinity}", "{\"dl_throughput\":1,\"extra\":[1,]}"] {
+        let q = parse_quality(payload, 0)
+        assert !q.error.is_empty()
+    }
+}
+
+test "quality accepts JSON whitespace escaped keys and unrelated metadata" {
+    let q = parse_quality(" \n {\"dl_\\u0074hroughput\":125000000,\"ul_throughput\":25000000,\"extra\":{\"nested\":[true,null,\"ok\"]}} \t ", 0)
+    assert q.download_mbps == .Some(125.0)
+    assert q.upload_mbps == .Some(25.0)
+    assert q.error.is_empty()
+}
+
+test "quality rejects output larger than original one MiB limit" {
+    let payload = quality_complete_payload()
+    for _ in 0..1048577 { payload.push(" ") }
+    assert !parse_quality(payload, 0).error.is_empty()
+}
+
+test "quality JSON uses snake case and preserves absent measurements" {
+    let defaults = Quality {}
+    assert defaults.download_mbps.is_none()
+    assert defaults.upload_mbps.is_none()
+    assert defaults.idle_ms.is_none()
+    assert defaults.rpm.is_none()
+    assert defaults.error.is_empty()
+    let q = parse_quality(quality_complete_payload(), 0)
+    let encoded = std.json.encode(q)
+    assert encoded.contains("\"download_mbps\"")
+    assert encoded.contains("\"upload_mbps\"")
+    assert encoded.contains("\"idle_ms\"")
+    assert encoded.contains("\"rpm\"")
+    let decoded = std.json.decode<Quality>(encoded)?
+    assert decoded.download_mbps == q.download_mbps
+    assert decoded.upload_mbps == q.upload_mbps
+    assert decoded.idle_ms == q.idle_ms
+    assert decoded.rpm == q.rpm
+    assert decoded.error == q.error
+}
+
+test "quality captured and synthetic fixtures" {
+    provide { std.sys.Host } {
+        let captured = std.sys.Fs.read_text("Tests/Fixtures/networkQuality-error.json")?
+        let error = parse_quality(captured, 0)
+        assert error.error.contains("NetworkQualityErrorDomain (1000)")
+        let full = parse_quality(std.sys.Fs.read_text("Tests/Fixtures/networkQuality-complete.json")?, 0)
+        assert full.download_mbps == .Some(125.0)
+        assert full.upload_mbps == .Some(25.0)
+        assert full.idle_ms == .Some(24.5)
+        assert full.rpm == .Some(1200.0)
+        assert full.error.is_empty()
+    }
+}

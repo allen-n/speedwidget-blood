@@ -1,0 +1,140 @@
+namespace speedwidget
+
+pub fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+pub fn data_directory() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    if std.sys.Env.var("SPEEDWIDGET_BLOOD_DIR") is .Some(dir) { if !dir.is_empty() { return dir.clone() } }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() { return std.path.join(home, "Library/Application Support/speedwidget-blood") }
+    }
+    fail std.sys.io(.NotFound, "HOME or SPEEDWIDGET_BLOOD_DIR")
+}
+
+priv struct CliCommand { kind: str, hours: f64 = 0.0, directory: str = "" }
+
+priv fn cli_parse(args: [str]) -> CliCommand {
+    if args.is_empty() { return CliCommand { kind: "gui" } }
+    let name = args[0]
+    if name == "--host-smoke" || name == "--render" || name == "--demo" { return CliCommand { kind: "gui" } }
+    if args.len() == 1 {
+        if name == "help" || name == "--help" || name == "-h" { return CliCommand { kind: "help" } }
+        if name == "status" || name == "raw" { return CliCommand { kind: "status" } }
+        if name == "test" || name == "--once" { return CliCommand { kind: name.clone() } }
+    }
+    if (name == "history" || name == "events") && args.len() <= 2 {
+        let hours = if args.len() == 1 { if name == "history" { 6.0 } else { 24.0 } }
+            else { std.num.parse_f64(args[1]) ?? 0.0 }
+        if hours.is_finite() && hours > 0.0 && hours <= 168.0 { return CliCommand { kind: name.clone(), hours } }
+    }
+    if name == "import" && args.len() == 2 && !args[1].is_empty() {
+        return CliCommand { kind: "import", directory: args[1].clone() }
+    }
+    CliCommand { kind: "invalid" }
+}
+
+priv const CLI_USAGE: str = "usage: speedwidget-blood [status|raw|history [hours]|events [hours]|import <directory>|test|--once|help]"
+
+priv fn cli_print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))?
+}
+
+priv fn cli_status_fresh(status: Status, now_ms: i64) -> bool {
+    let .Some(updated) = timestamp_ms(status.updatedAt) else { return false }
+    let ns = try { std.time.parse_rfc3339(status.updatedAt)?.ns } catch { std.Malformed { .. } => return false }
+    let oldest = std.i64.saturating_sub(now_ms, 180000)
+    let newest = std.i64.saturating_add(now_ms, 5000)
+    updated >= oldest && updated <= newest
+        && !(updated == oldest && ns % 1000000 == 0)
+        && !(updated == newest && ns % 1000000 != 0)
+}
+
+priv fn cli_read_status(dir: str, now_ms: i64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "status.json")
+    let text = ipc_read_text(path, 131072)?
+    let status = try { std.json.decode<Status>(text)? } catch { std.json.Bad { .. } => fail std.sys.io(.Invalid, path) }
+    if !cli_status_fresh(status, now_ms) { fail std.sys.io(.Invalid, "status is stale or has an invalid updatedAt") }
+    text
+}
+
+priv fn cli_stream_exists(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(std.path.join(dir, name))? && !std.sys.Fs.exists(std.path.join(dir, "import.json"))? {
+        fail std.sys.io(.NotFound, std.path.join(dir, name))
+    }
+}
+
+priv fn cli_once() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals } {
+    let executable = match std.sys.Env.var("SPEEDWIDGET_BLOOD_NETWORK_QUALITY_EXECUTABLE") {
+        .Some(path) => if path.is_empty() { "/usr/bin/networkQuality" } else { path.clone() },
+        .None => "/usr/bin/networkQuality",
+    }
+    let quality = try {
+        let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+        defer signals.close()?
+        let job = start_quality_job(executable, 45000000000)?
+        defer cancel_quality_job(move job)
+        let result = Quality { error: "networkQuality did not complete" }
+        loop {
+            if std.sys.Signals.try_recv(signals)?.is_some() {
+                result = Quality { error: "networkQuality cancelled by process signal" }
+                break
+            }
+            if poll_quality_job(mut job) is .Some(q) { result = q; break }
+            std.time.sleep(std.time.millis(10))
+        }
+        result
+    } catch {
+        std.sys.IoError { kind, path } => Quality { error: "networkQuality could not start: ${kind.message()} ($path)" },
+    }
+    if (try cli_print(once_json(quality))).is_err() { return 1 }
+    if quality.error.is_empty() && quality.download_mbps.is_some() && quality.upload_mbps.is_some() { 0 } else { 1 }
+}
+
+priv fn cli_test(dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = cli_read_status(dir, wall_ms())?
+    let started = std.sys.Clock.now()
+    let request = CliRequest { id: "${std.sys.Process.pid()}-$started", at_ms: wall_ms() }
+    defer ipc_cleanup(dir, request)
+    std.sys.Fs.make_dir_all(std.path.join(dir, "requests"))?
+    std.sys.Fs.write_atomic(ipc_path(dir, "requests", request.id), std.bytes.of_str(std.json.encode(request)))?
+    while std.sys.Clock.now() - started < 65000000000 {
+        if ipc_matching_response(dir, request) is .Some(response) {
+            if !response.error.is_empty() { std.sys.Stdio.eprintln(response.error) }
+            cli_print(response.status_json)?
+            return response.exit_code
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    std.sys.Stdio.eprintln("test request timed out waiting for monitor")
+    1
+}
+
+/// Arguments exclude the executable. Only explicit GUI flags/empty args fall through.
+pub fn dispatch_cli(args: [str]) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
+    let command = cli_parse(args)
+    if command.kind == "gui" { return .None }
+    if command.kind == "invalid" { std.sys.Stdio.eprintln(CLI_USAGE); return .Some(2) }
+    if command.kind == "help" { return .Some(try { cli_print(CLI_USAGE)?; 0u8 } catch { std.sys.IoError { .. } => 2u8 }) }
+    if command.kind == "--once" { return .Some(cli_once()) }
+    let code: u8 = try {
+        let dir = data_directory()?
+        let now_ms = wall_ms()
+        if command.kind == "status" { cli_print(cli_read_status(dir, now_ms)?)? }
+        else if command.kind == "history" {
+            cli_stream_exists(dir, "history.jsonl")?
+            let from = std.i64.saturating_sub(now_ms, (command.hours * 3600000.0).to_i64())
+            for row in read_samples(dir, now_ms)? { if (timestamp_ms(row.t) ?? std.i64.MIN) >= from { cli_print(std.json.encode(row))? } }
+        } else if command.kind == "events" {
+            cli_stream_exists(dir, "events.jsonl")?
+            let from = std.i64.saturating_sub(now_ms, (command.hours * 3600000.0).to_i64())
+            for row in read_events(dir, now_ms)? { if (timestamp_ms(row.t) ?? std.i64.MIN) >= from { cli_print(std.json.encode(row))? } }
+        } else if command.kind == "import" {
+            let summary = import_history(command.directory, dir, now_ms)?
+            cli_print("{\"samples\":${summary.samples},\"events\":${summary.events}}")?
+        } else if command.kind == "test" { return .Some(cli_test(dir)?) }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("${kind.message()}: $path"); 2 },
+    }
+    .Some(code)
+}

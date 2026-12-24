@@ -1,0 +1,179 @@
+namespace speedwidget
+
+priv fn view_send(mut s: Dashboard, msg: UiMsg) {
+    let cmds = update_dashboard(mut s, msg, ui.Cmds.new<UiMsg>())
+    assert cmds.is_empty()
+}
+
+test "dashboard defaults range and dismiss never request a test" {
+    let s = Dashboard {}
+    assert s.action == .None && !s.testing
+    assert s.download is .None && s.upload is .None
+    view_send(mut s, .Range(24))
+    assert s.history_hours == 24 && s.action == .None
+    view_send(mut s, .Range(2))
+    assert s.history_hours == 24
+    s.panel.visible = true
+    view_send(mut s, .Dismiss)
+    assert !s.panel.visible && !s.panel.quit && s.action == .None
+}
+
+test "dashboard explicit tests require a path and never fabricate measurements" {
+    let s = Dashboard {}
+    view_send(mut s, .RunTest)
+    assert s.action == .None && !s.testing
+    s.connection.pathUp = true
+    view_send(mut s, .RunTest)
+    assert s.action == .RunTest
+    assert s.download is .None && s.upload is .None && s.points.is_empty()
+    s.action = .None
+    s.testing = true
+    view_send(mut s, .RunTest)
+    assert s.action == .None
+}
+
+test "dashboard controls expose host actions and panel lifecycle only" {
+    let s = Dashboard {}
+    view_send(mut s, .Details)
+    assert s.details
+    view_send(mut s, .Details)
+    assert !s.details
+    view_send(mut s, .Settings)
+    assert s.settings
+    view_send(mut s, .Login)
+    assert s.action == .Login && s.login == -1
+    view_send(mut s, .OpenData)
+    assert s.action == .OpenData
+    view_send(mut s, .CopyCli)
+    assert s.action == .CopyCli
+    view_send(mut s, .About)
+    assert s.action == .About
+    view_send(mut s, .Quit)
+    assert s.panel.quit
+}
+
+test "chart_points retains timestamp boundaries partial and failed gaps without synthesis" {
+    let points = [
+        HistoryPoint { at_ms: 0, download: .Some(100.0) },
+        HistoryPoint { at_ms: 3600000, upload: .Some(20.0) },
+        HistoryPoint { at_ms: 5400000, failed: true },
+        HistoryPoint { at_ms: 7200000, download: .Some(0.0) },
+        HistoryPoint { at_ms: 7200001, download: .Some(999.0) }
+    ]
+    let shown = chart_points(points, 7200000, 1)
+    assert shown.len() == 3
+    assert shown[0].at_ms == 3600000 && shown[0].download is .None
+    assert shown[1].failed && shown[1].download is .None && shown[1].upload is .None
+    assert shown[2].download == .Some(0.0)
+    assert chart_points(points, 7200000, 6).len() == 4
+    assert chart_points(points, 7200000, 24).len() == 4
+    assert chart_points(points, 7200000, 2).is_empty()
+}
+
+test "dashboard native headless build is honest when empty offline partial or testing" {
+    let s = Dashboard {}
+    let w = ui.Scene.open<UiMsg>(256, 396.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_dashboard)
+    assert shell.presented == 1 && shell.runs > 0 && shell.strokes > 0
+    assert s.action == .None && s.points.is_empty()
+    s.connection.pathUp = true
+    s.state = .Online
+    s.upload = .Some(12.0)
+    s.testing = true
+    s.details = true
+    s.settings = true
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_dashboard)
+    assert shell.presented == 2 && s.download is .None && s.action == .None
+}
+
+test "chart timestamp positions preserve full gaps and canvas batches never drop tests" {
+    assert chart_x(0, 3600000, 1, 356.0) == 6.0
+    assert chart_x(1800000, 3600000, 1, 356.0) == 178.0
+    assert chart_x(3600000, 3600000, 1, 356.0) == 350.0
+    let points: Vec<HistoryPoint> = []
+    for i in 0..121 {
+        points.push(HistoryPoint { at_ms: i.to_i64() * 1000, download: .Some(50.0), upload: .Some(10.0), failed: true })
+    }
+    let s = Dashboard { points: move points, now_ms: 120000 }
+    let w = ui.Scene.open<UiMsg>(256, 396.0, 680.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_dashboard)
+    assert shell.strokes == 2 * (69 + 3 + 121 * 4)
+    for f in ui.lint_layout(w, ui.LayoutLintConfig {}) {
+        if f.rule == .ContentOverflow || f.rule == .CanvasOverflow || f.rule == .DuplicateSiblingKey {
+            dbg(f.rule)
+            dbg(f.node)
+            assert false
+        }
+    }
+}
+
+test "dashboard keyboard shortcuts request only explicit guarded actions" {
+    let s = Dashboard { panel: PanelState { visible: true } }
+    let w = ui.Scene.open<UiMsg>(256, 396.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_dashboard)
+    w.input_with(mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { cmd: true } }, draw_dashboard, update_dashboard)
+    assert s.action == .None
+    s.connection.pathUp = true
+    w.input_with(mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { cmd: true } }, draw_dashboard, update_dashboard)
+    assert s.action == .RunTest && s.download is .None
+    s.action = .None
+    w.input_with(mut s, .Key { key: .Escape }, draw_dashboard, update_dashboard)
+    assert !s.panel.visible && s.action == .None
+    w.input_with(mut s, .Key { key: .Char { ch: 'q' }, mods: ui.Mods { cmd: true } }, draw_dashboard, update_dashboard)
+    assert s.panel.quit
+}
+
+test "history paints missing readings as absent not zero and every explicit test has a mark" {
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 356.0, 80.0), 0)
+    let partial = [HistoryPoint { at_ms: 0, upload: .Some(12.0) }]
+    paint_history(partial, 0, 1, 100.0, mut c)
+    assert c.len() == 1
+    c.begin()
+    let failed = [HistoryPoint { at_ms: 0, failed: true }]
+    paint_history(failed, 0, 1, 100.0, mut c)
+    assert c.len() == 2
+    c.begin()
+    let missing = [HistoryPoint { at_ms: 0 }]
+    paint_history(missing, 0, 1, 100.0, mut c)
+    assert c.len() == 1
+}
+
+test "dashboard measured expanded content remains inside the native panel width" {
+    let s = Dashboard {
+        connection: Connection { pathUp: true, network: "Office Wi-Fi", interface: "en0", wifi: .Some(Wifi { rssiDbm: -58, noiseDbm: -92, linkMbps: 866.0, channel: 44, band: "5 GHz" }) },
+        state: .Online, download: .Some(482.6), upload: .Some(94.2), idle_ms: .Some(12.4), rpm: .Some(1248.0),
+        last_test_ms: .Some(0), now_ms: 480000, details: true, settings: true,
+        points: [HistoryPoint { at_ms: 0, download: .Some(482.6), upload: .Some(94.2) }]
+    }
+    let w = ui.Scene.open<UiMsg>(256, 396.0, 680.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_dashboard)
+    for f in ui.lint_layout(w, ui.LayoutLintConfig {}) {
+        assert f.rule != .ContentOverflow && f.rule != .CanvasOverflow && f.rule != .DuplicateSiblingKey
+    }
+    let footer = w.slab.shown.find(ui.key("dashboard").child("footer")) ?? 10000u64
+    assert footer < 10000
+    let bounds = w.slab.shown.presented[footer]
+    assert bounds.x >= 20.0 && bounds.x + bounds.w <= 376.0
+}
+
+test "dashboard native controls fit the recommended size and range activation never tests" {
+    let s = Dashboard { connection: Connection { pathUp: true } }
+    let w = ui.Scene.open<UiMsg>(256, 396.0, 680.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_dashboard)
+    let root = ui.key("dashboard")
+    let run = w.slab.shown.find(root.child("run-test")) ?? 10000u64
+    let footer = w.slab.shown.find(root.child("footer")) ?? 10000u64
+    assert run < 10000 && footer < 10000
+    assert w.slab.shown.presented[run].y + w.slab.shown.presented[run].h <= 640.0
+    assert w.slab.shown.presented[footer].y + w.slab.shown.presented[footer].h <= 660.0
+    w.input_with(mut s, .Activate { id: root.child("history-header").child("day") }, draw_dashboard, update_dashboard)
+    assert s.history_hours == 24 && s.action == .None && s.download is .None
+    w.input_with(mut s, .Activate { id: root.child("run-test") }, draw_dashboard, update_dashboard)
+    assert s.action == .RunTest
+}

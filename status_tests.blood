@@ -1,0 +1,27 @@
+namespace speedwidget
+
+test "status omits unavailable metrics and unknown total test traffic" {
+    let text = std.json.encode(Status {})
+    assert !text.contains("\"burstMbps\"")
+    assert !text.contains("widgetBytesToday")
+    assert !text.contains("\"lastFailedTest\"")
+    assert text.contains("\"publicIP\":\"\"")
+    assert text.contains("\"reachabilityBytesToday\":0")
+}
+
+test "legacy estimates are not native aggregate speeds" {
+    let rows = [Sample { t: iso_time(1000), state: "online", burstMbps: .Some(999.0) }]
+    assert window_stats(rows, 2000).maxBurstMbps is .None
+}
+
+test "explicit test rows are not additional offline minutes" {
+    let rows = [
+        Sample { t: iso_time(1000), state: "offline", measurementSource: .Some("networkQuality"), burstFailed: .Some(true) },
+        Sample { t: iso_time(2000), state: "offline", measurementSource: .Some("reachability") },
+    ]
+    let window = window_stats(rows, 3000)
+    assert window.minutesOffline == 1 && window.failedTests == 1
+    let events = [Event { t: iso_time(1000), state: "offline", link: "", note: .Some("networkQuality failed"), testFailed: .Some(true) }]
+    let stability = rate_stability(rows, events, .Offline, 3000)
+    assert stability.drops == 0 && stability.downMinutes == 1 && stability.label == "down"
+}

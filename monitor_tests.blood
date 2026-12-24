@@ -1,0 +1,151 @@
+namespace speedwidget
+
+priv layer SimulatedNetwork(connection: Connection, result: f64): NetworkHost {
+    fn generation() -> u64 { connection.generation }
+    fn observe() -> Connection fails { std.sys.IoError } { connection.clone() }
+    fn probe_result() -> f64 { result }
+    fn probe_start(_host: str, _port: str) -> bool { false }
+    fn probe_cancel() {}
+}
+
+test "late old-network failure between observation ticks cannot declare an outage" {
+    provide { std.sys.MemFs, Mac } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        m.state = .Online
+        m.connection = Connection { pathUp: true, interface: "en0", gateway: "A", generation: 1 }
+        m.probing = true
+        m.probe_generation = 1
+        m.failures = 1
+        m.next_observe_ns = 2000000000
+        let connection = Connection { pathUp: true, interface: "en0", gateway: "B", generation: 2 }
+        provide { SimulatedNetwork(connection, -2.0) } {
+            tick_monitor(mut m, 1100, 100000000, "localhost", "443")?
+        }
+        assert m.state == .Online && m.failures == 0 && m.minute_lost == 0
+        assert m.connection.generation == 2
+    }
+}
+
+test "network switches clear old loss and traffic but preserve daily probe accounting" {
+    provide { std.sys.MemFs } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        m.state = .Online
+        m.connection = Connection { pathUp: true, interface: "en0", gateway: "A", generation: 1 }
+        m.minute_lost = 6
+        m.minute_ping = .Some(900.0)
+        m.ping_ms = .Some(900.0)
+        m.rx_peak = 999.0
+        m.rx_total = 1000000
+        m.traffic_ms = 1000
+        m.minute_bytes = 1500
+        m.next_minute_ns = 1
+        let connection = Connection { pathUp: true, interface: "en0", gateway: "B", generation: 2 }
+        provide { SimulatedNetwork(connection, -1.0) } {
+            tick_monitor(mut m, 1100, 100000000, "localhost", "443")?
+        }
+        assert m.minute_lost == 0 && m.minute_ping.is_none() && m.ping_ms.is_none()
+        assert m.rx_peak == 0.0 && m.rx_total == 0 && m.traffic_ms == 0
+        assert m.minute_bytes == 1500 && m.samples.is_empty()
+        assert rate_stability(m.samples, m.events, m.state, 1100).score == 100
+    }
+}
+
+test "brief wake reconnection is sleep bookkeeping rather than an outage" {
+    provide { std.sys.MemFs, SimulatedNetwork(Connection { generation: 2 }, -1.0) } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        m.state = .Online
+        m.connection = Connection { pathUp: true, interface: "en0", generation: 1 }
+        monitor_sleep(mut m, true, 2000, 1000000000)?
+        monitor_sleep(mut m, false, 362000, 2000000000)?
+        tick_monitor(mut m, 362100, 2100000000, "localhost", "443")?
+        assert m.state == .Offline
+        assert rate_stability(m.samples, m.events, m.state, 362100).drops == 0
+        assert m.samples.is_empty()
+        tick_monitor(mut m, 378000, 18000000000, "localhost", "443")?
+        assert rate_stability(m.samples, m.events, m.state, 378000).drops == 1
+    }
+}
+
+test "sleep duration is excluded from an existing down interval" {
+    provide { std.sys.MemFs, SimulatedNetwork(Connection {}, -1.0) } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        m.state = .NoInternet
+        monitor_sleep(mut m, true, 2000, 1000000000)?
+        monitor_sleep(mut m, false, 362000, 2000000000)?
+        assert 362000 - m.state_since == 1000
+    }
+}
+
+test "generation-only network changes advance the stability cutoff" {
+    provide { std.sys.MemFs, SimulatedNetwork(Connection { pathUp: true, interface: "en0", gateway: "router", generation: 2 }, -1.0) } {
+        let m = open_monitor("/monitor", 900, 0)?
+        m.state = .Online
+        m.connection = Connection { pathUp: true, interface: "en0", gateway: "router", generation: 1 }
+        m.samples.push(Sample { t: iso_time(1000), state: "online", measurementSource: .Some("reachability"), pingFails: .Some(6) })
+        tick_monitor(mut m, 1100, 100000000, "localhost", "443")?
+        assert rate_stability(m.samples, m.events, m.state, 1100).score == 100
+    }
+}
+
+test "coalesced sleep and wake events retain their actual notification times" {
+    provide { std.sys.MemFs, SimulatedNetwork(Connection {}, -1.0) } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        m.state = .NoInternet
+        handle_workspace_events(mut m, 12, 2000, 362000, 362100, 2000000000)?
+        assert !m.asleep && m.wake_recovering
+        assert 362100 - m.state_since == 1100
+    }
+}
+
+test "only an explicit accepted request can start a full test" {
+    let m = Monitor { dir: "/unused", state_since: 0 }
+    assert !can_start_test(m)
+    m.connection.pathUp = true
+    assert can_start_test(m)
+    m.metrics.testing = true
+    assert !can_start_test(m)
+}
+
+test "history restoration never relabels legacy burst estimates" {
+    let legacy = Sample { t: iso_time(1000), state: "online", burstMbps: .Some(999.0) }
+    let native = Sample { t: iso_time(2000), state: "online", burstMbps: .Some(480.0), uploadMbps: .Some(94.0), measurementSource: .Some("networkQuality") }
+    let failed = Sample { t: iso_time(3000), state: "online", measurementSource: .Some("networkQuality"), testError: .Some("failed") }
+    let m = restore_metrics([legacy, native, failed])
+    assert m.download == .Some(480.0) && m.upload == .Some(94.0)
+    assert m.error == "failed" && m.completed_at == .Some(3000)
+    assert !m.testing
+}
+
+test "restoration orders imported minute rows by test completion not row timestamp" {
+    let immediate = Sample { t: iso_time(20000), state: "online", burstMbps: .Some(200.0), uploadMbps: .Some(50.0),
+        measurementSource: .Some("networkQuality"), testCompletedAt: .Some(iso_time(20000)) }
+    let older_minute = Sample { t: iso_time(60000), state: "online", burstMbps: .Some(100.0), uploadMbps: .Some(25.0),
+        measurementSource: .Some("networkQuality"), testCompletedAt: .Some(iso_time(10000)), testError: .Some("older failure") }
+    let metrics = restore_metrics([immediate, older_minute])
+    assert metrics.download == .Some(200.0) && metrics.upload == .Some(50.0)
+    assert metrics.download_at == .Some(20000) && metrics.completed_at == .Some(20000)
+    assert metrics.error.is_empty()
+}
+
+test "manual completions are durable individually within the same minute" {
+    provide { std.sys.MemFs } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        finish_quality(mut m, Quality { download_mbps: .Some(480.0), upload_mbps: .Some(94.0) }, 2000)?
+        finish_quality(mut m, Quality { download_mbps: .Some(500.0), upload_mbps: .Some(96.0) }, 3000)?
+        let rows = read_samples("/monitor", 4000)?
+        assert rows.len() == 2
+        assert rows[0].burstMbps == .Some(480.0) && rows[1].burstMbps == .Some(500.0)
+        assert rows[0].bytesUsed == 0 && rows[1].bytesUsed == 0
+        assert m.state == .Offline
+    }
+}
+
+test "tool failure alone never declares an internet outage" {
+    provide { std.sys.MemFs } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        m.state = .Online
+        finish_quality(mut m, Quality { error: "bad JSON" }, 2000)?
+        assert m.state == .Online && m.failures == 0
+        assert !m.metrics.testing && m.metrics.error == "bad JSON"
+    }
+}

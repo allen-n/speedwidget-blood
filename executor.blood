@@ -1,0 +1,105 @@
+namespace speedwidget
+
+/// Linear owner: consume with cancel_quality_job, including after completion.
+pub struct QualityJob {
+    priv child: Option<std.sys.IoChild>,
+    priv stdout: std.bytes.Bytes,
+    priv stdout_eof: bool = false,
+    priv started_ns: u64,
+    priv timeout_ns: u64,
+}
+
+/// Runs only this executable with exactly -c -M 30, never a shell.
+/// The caller supplies the watchdog (normally 45000000000 ns); zero disables it.
+pub fn start_quality_job(executable: str, timeout_ns: u64) -> QualityJob needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(executable)
+    cmd.args = ["-c", "-M", "30"]
+    cmd.timeout_ns = timeout_ns
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Null
+    let started_ns = std.perf.now_ns()
+    let child = std.sys.spawn_io(cmd, options)?
+    QualityJob { child: .Some(move child), stdout: std.bytes.Bytes.new(), started_ns, timeout_ns }
+}
+
+priv fn quality_job_expired(started_ns: u64, timeout_ns: u64) -> bool {
+    timeout_ns != 0 && std.perf.now_ns() - started_ns >= timeout_ns
+}
+
+priv fn quality_job_timeout() -> Option<Quality> {
+    .Some(Quality { error: "networkQuality timed out" })
+}
+
+priv fn quality_job_poll_child(mut child: std.sys.IoChild, mut stdout: std.bytes.Bytes, mut stdout_eof: bool, started_ns: u64, timeout_ns: u64) -> Option<Quality> {
+    if quality_job_expired(started_ns, timeout_ns) { return quality_job_timeout() }
+    try {
+        // With stderr Null, each zero-wait read captures at most READ_SPARE (4096)
+        // bytes. Sixteen reads cap one UI tick at 64 KiB, even for a busy writer.
+        let chunk = std.bytes.Bytes.new()
+        for _ in 0..16 {
+            if stdout_eof { break }
+            chunk.clear()
+            let read: Option<u64> = try {
+                .Some(child.read_stdout_within(mut chunk, 0)?)
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => .None,
+                std.sys.IoError { kind: .WouldBlock, .. } => .None,
+                _ => ?,
+            }
+            let .Some(n) = read else { break }
+            if n == 0 {
+                stdout_eof = true
+                break
+            }
+            if stdout.len() + n > 1048576 {
+                return .Some(Quality { error: "networkQuality output exceeds one MiB" })
+            }
+            stdout.push_bytes(chunk.view_of())
+        }
+        // This independent deadline also covers stdout EOF before process exit,
+        // and an already-reaped leader whose descendants still hold the pipe.
+        if quality_job_expired(started_ns, timeout_ns) { return quality_job_timeout() }
+        let status = child.try_wait()?
+        if stdout_eof && status is .Some(exit) {
+            let code: i64 = match exit {
+                .Code { code } => code.to_i64(),
+                .Signal { number } => 128 + number.to_i64(),
+                .Unknown => return .Some(Quality { error: "networkQuality exit status is unknown" }),
+            }
+            let payload = try {
+                stdout.to_str()?
+            } catch {
+                std.Malformed { .. } => return .Some(Quality { error: "networkQuality returned invalid UTF-8" }),
+            }
+            return .Some(parse_quality(payload, code))
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(Quality { error: "networkQuality process I/O error: ${kind.message()} ($path)" }),
+    }
+}
+
+/// Polls once without waiting for output or exit, returning completion only once.
+/// Every terminal path aborts/reaps the owned group and closes all pipes.
+pub fn poll_quality_job(mut job: QualityJob) -> Option<Quality> needs { std.sys.Process } {
+    let .Some(child) = move job.child else {
+        job.child = .None
+        return .None
+    }
+    let result = quality_job_poll_child(mut child, mut job.stdout, mut job.stdout_eof, job.started_ns, job.timeout_ns)
+    if result.is_some() {
+        child.abort()
+        job.child = .None
+        job.stdout.clear()
+    } else {
+        job.child = .Some(move child)
+    }
+    result
+}
+
+/// Closes pipes, kills the owned process group, and reaps; safe after completion.
+pub fn cancel_quality_job(move job: QualityJob) needs { std.sys.Process } {
+    let QualityJob { child, stdout: _, stdout_eof: _, started_ns: _, timeout_ns: _ } = move job
+    if move child is .Some(child) { child.abort() }
+}

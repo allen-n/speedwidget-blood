@@ -1,0 +1,18 @@
+namespace speedwidget
+
+test "partial native result preserves independently successful directions" {
+    let m = Metrics {}
+    apply_quality(mut m, Quality { download_mbps: .Some(480.0), upload_mbps: .Some(94.0), idle_ms: .Some(12.0), rpm: .Some(1248.0) }, 1000)
+    apply_quality(mut m, Quality { upload_mbps: .Some(80.0), error: "partial" }, 2000)
+    assert m.download == .Some(480.0) && m.download_at == .Some(1000)
+    assert m.upload == .Some(80.0) && m.upload_at == .Some(2000)
+    assert m.idle_ms is .None && m.rpm is .None
+    assert m.completed_at == .Some(2000) && m.error == "partial" && !m.testing
+}
+
+test "once output uses compatible keys and omits unknown byte totals" {
+    let text = once_json(Quality { download_mbps: .Some(10.0), upload_mbps: .Some(5.0) })
+    assert text.contains("\"source\":\"networkQuality\"")
+    assert text.contains("\"burstMbps\":10")
+    assert !text.contains("widgetBytesToday") && !text.contains("\"error\"")
+}

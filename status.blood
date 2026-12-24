@@ -1,0 +1,142 @@
+namespace speedwidget
+
+@derive(std.Json)
+pub struct WindowStats {
+    hours: u64 = 6
+    maxObservedMbps: f64 = 0.0
+    @std.Json(omit_empty: true)
+    medianPingMs: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    maxBurstMbps: Option<f64> = .None
+    failedTests: u64 = 0
+    minutesOffline: u64 = 0
+    minutesNoInternet: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Stability {
+    label: str = "stable"
+    score: i64 = 100
+    windowMinutes: u64 = 60
+    drops: u64 = 0
+    failedTests: u64 = 0
+    lostPings: u64 = 0
+    downMinutes: u64 = 0
+    reasons: Vec<str> = []
+    since: str = "1970-01-01T00:00:00Z"
+    @std.Json(omit_empty: true)
+    pingMedianMs: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    pingP90Ms: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Status {
+    updatedAt: str = "1970-01-01T00:00:00Z"
+    state: str = "offline"
+    stateSince: str = "1970-01-01T00:00:00Z"
+    lastEvent: str = "Starting…"
+    network: str = "Offline"
+    interface: str = "?"
+    kind: str = "offline"
+    metered: bool = false
+    iPhoneHotspot: bool = false
+    gateway: str = ""
+    publicIP: str = ""
+    cloudflareLocation: str = ""
+    measurementSource: str = "networkQuality"
+    testing: bool = false
+    reachabilityBytesToday: u64 = 0
+    last6h: WindowStats = WindowStats {}
+    files: Map<str, str> = Map.new<str, str>()
+    @std.Json(omit_empty: true)
+    wifi: Option<Wifi> = .None
+    @std.Json(omit_empty: true)
+    pingMs: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    burstMbps: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    burstAt: Option<str> = .None
+    @std.Json(omit_empty: true)
+    uploadMbps: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    uploadAt: Option<str> = .None
+    @std.Json(omit_empty: true)
+    idleLatencyMs: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    responsivenessRpm: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    testCompletedAt: Option<str> = .None
+    @std.Json(omit_empty: true)
+    lastFailedTest: Option<str> = .None
+    @std.Json(omit_empty: true)
+    lastFailedTestAt: Option<str> = .None
+    @std.Json(omit_empty: true)
+    stability: Option<Stability> = .None
+}
+
+pub fn window_stats(rows: [Sample], now_ms: i64) -> WindowStats {
+    let result = WindowStats {}
+    let pings: Vec<f64> = []
+    for row in rows {
+        let at = timestamp_ms(row.t) ?? 0
+        if at < now_ms - 21600000 || at > now_ms { continue }
+        result.maxObservedMbps = std.num.max(result.maxObservedMbps, row.rxPeakMbps)
+        if row.pingMs is .Some(ping) { pings.push(ping) }
+        if row.measurementSource == .Some("networkQuality") {
+            if row.burstMbps is .Some(speed) { result.maxBurstMbps = .Some(std.num.max(result.maxBurstMbps ?? 0.0, speed)) }
+        }
+        if row.burstFailed == .Some(true) || row.uploadFailed == .Some(true) { result.failedTests += 1 }
+        if row.measurementSource != .Some("networkQuality") {
+            if row.state == "offline" { result.minutesOffline += 1 }
+            if row.state == "noInternet" { result.minutesNoInternet += 1 }
+        }
+    }
+    pings.sort()
+    if !pings.is_empty() { result.medianPingMs = .Some(pings[pings.len() / 2]) }
+    result
+}
+
+pub fn rate_stability(rows: [Sample], events: [Event], state: Link, now_ms: i64) -> Stability {
+    let from = now_ms - 3600000
+    for event in events {
+        if event.note is .Some(note) && note.starts_with("network: ") {
+            from = std.num.max(from, timestamp_ms(event.t) ?? from)
+        }
+    }
+    let result = Stability { since: iso_time(from) }
+    let pings: Vec<f64> = []
+    for row in rows {
+        let at = timestamp_ms(row.t) ?? 0
+        if at < from || at > now_ms { continue }
+        if row.pingMs is .Some(ping) { pings.push(ping) }
+        if row.burstFailed == .Some(true) || row.uploadFailed == .Some(true) { result.failedTests += 1 }
+        if row.pingFails is .Some(count) && count > 0 { result.lostPings += count.to_u64() }
+        if row.state != "online" && row.measurementSource != .Some("networkQuality") { result.downMinutes += 1 }
+    }
+    for event in events {
+        let at = timestamp_ms(event.t) ?? 0
+        if at < from || at > now_ms || event.state == "online" || event.testFailed == .Some(true) { continue }
+        if event.note is .Some(note) && !note.starts_with("network: ") && !note.starts_with("sleep: ") && !note.contains("asleep") {
+            result.drops += 1
+        }
+    }
+    pings.sort()
+    let jitter = false
+    if !pings.is_empty() {
+        let median = pings[pings.len() / 2]
+        let p90 = pings[std.num.min(pings.len() - 1, pings.len() * 9 / 10)]
+        result.pingMedianMs = .Some(median)
+        result.pingP90Ms = .Some(p90)
+        jitter = p90 > median * 2.5 && p90 > 500.0
+    }
+    let penalty = result.drops * 25 + result.failedTests * 15 + result.lostPings * 5 + result.downMinutes * 10 + if jitter { 20 } else { 0 }
+    result.score = 100 - std.num.min(penalty, 100).to_i64()
+    result.label = if state != .Online { "down" } else if result.score >= 80 { "stable" } else { "unstable" }
+    if result.drops > 0 { result.reasons.push("${result.drops} drops") }
+    if result.downMinutes > 0 { result.reasons.push("${result.downMinutes} min down") }
+    if result.failedTests > 0 { result.reasons.push("${result.failedTests} failed tests") }
+    if result.lostPings > 0 { result.reasons.push("${result.lostPings} lost probes") }
+    if jitter { result.reasons.push("probe latency spikes") }
+    result
+}

@@ -1,0 +1,243 @@
+namespace speedwidget
+
+pub const RETENTION_MS: i64 = 604800000i64
+pub const MAX_STORE_FILE_BYTES: u64 = 33554432u64
+
+@derive(std.Json)
+pub struct Sample {
+    t: str,
+    state: str,
+    rxPeakMbps: f64 = 0.0,
+    rxAvgMbps: f64 = 0.0,
+    txAvgMbps: f64 = 0.0,
+    bytesUsed: i64 = 0,
+    link: str = "",
+    pingMs: Option<f64> = .None,
+    burstMbps: Option<f64> = .None,
+    burstFailed: Option<bool> = .None,
+    pingFails: Option<i64> = .None,
+    uploadMbps: Option<f64> = .None,
+    uploadFailed: Option<bool> = .None,
+    measurementSource: Option<str> = .None,
+    idleLatencyMs: Option<f64> = .None,
+    responsivenessRpm: Option<f64> = .None,
+    testCompletedAt: Option<str> = .None,
+    testError: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Event {
+    t: str,
+    state: str,
+    link: str,
+    note: Option<str> = .None,
+    testFailed: Option<bool> = .None,
+}
+
+@derive(Copy)
+pub struct ImportSummary { samples: u64, events: u64 }
+
+// One publication point for both imported streams. Ordinary JSONL remains independent.
+@derive(std.Json)
+priv struct ImportBundle { samples: Vec<Sample>, events: Vec<Event> }
+
+priv fn store_timestamp_ns(text: str) -> Option<i64> {
+    try { .Some(std.time.parse_rfc3339(text)?.ns) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn store_millis(ns: i64) -> i64 {
+    let ms = ns / 1000000
+    // Floor pre-epoch fractions, rather than rounding them toward the future.
+    if ns < 0 && ns % 1000000 != 0 { ms - 1 } else { ms }
+}
+
+pub fn timestamp_ms(text: str) -> Option<i64> {
+    let .Some(ns) = store_timestamp_ns(text) else { return .None }
+    .Some(store_millis(ns))
+}
+
+/// Milliseconds must fit the nanosecond range of std.time.Timestamp (1677–2262).
+pub fn iso_time(ms: i64) -> str
+    requires ms >= -9223372036854i64 && ms <= 9223372036854i64 {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1000000 })
+}
+
+priv fn store_valid_time(text: str, now_ms: i64) -> bool {
+    let .Some(ns) = store_timestamp_ns(text) else { return false }
+    let ms = store_millis(ns)
+    if ms == now_ms && ns % 1000000 != 0 { return false }
+    // Timestamp's representable millisecond range makes this addition safe even for extreme now_ms.
+    ms <= now_ms && now_ms <= ms + RETENTION_MS
+}
+
+priv fn store_valid_state(state: str) -> bool {
+    state == "online" || state == "offline" || state == "noInternet"
+}
+
+priv fn store_metric(value: f64) -> bool { value.is_finite() && value >= 0.0 }
+priv fn store_optional_metric(value: Option<f64>) -> bool {
+    match value { .Some(n) => store_metric(n), .None => true }
+}
+
+priv fn store_valid_sample(row: Sample, now_ms: i64) -> bool {
+    if !store_valid_state(row.state) || !store_valid_time(row.t, now_ms) { return false }
+    if !store_metric(row.rxPeakMbps) || !store_metric(row.rxAvgMbps) || !store_metric(row.txAvgMbps) { return false }
+    if !store_optional_metric(row.pingMs) || !store_optional_metric(row.burstMbps)
+        || !store_optional_metric(row.uploadMbps) || !store_optional_metric(row.idleLatencyMs)
+        || !store_optional_metric(row.responsivenessRpm) || row.bytesUsed < 0 { return false }
+    if row.pingFails is .Some(n) { if n < 0 { return false } }
+    if row.testCompletedAt is .Some(t) { if !store_valid_time(t, now_ms) { return false } }
+    true
+}
+
+// Canonical full payload includes provenance and completion time: never dedup by minute alone.
+priv fn store_sorted<T>(move entries: Vec<(i64, str, T)>) -> Vec<T> {
+    entries.sort_by(|a, b| {
+        let order = std.Ord.cmp(a.0, b.0)
+        if order == .Equal { std.Ord.cmp(a.1, b.1) } else { order }
+    })
+    let rows: Vec<T> = []
+    let previous: Option<str> = .None
+    for entry in move entries {
+        if previous is .Some(key) { if key == entry.1 { continue } }
+        previous = .Some(entry.1)
+        rows.push(move entry.2)
+    }
+    rows
+}
+
+pub fn parse_samples(text: str, now_ms: i64) -> Vec<Sample> {
+    if text.len() > MAX_STORE_FILE_BYTES { return [] }
+    let entries: Vec<(i64, str, Sample)> = []
+    for line in text.lines() {
+        let row = try std.json.decode<Sample>(line)
+        if row is .Ok(sample) {
+            if store_valid_sample(sample, now_ms) {
+                entries.push((store_timestamp_ns(sample.t) ?? 0, std.json.encode(sample), sample.clone()))
+            }
+        }
+    }
+    store_sorted(move entries)
+}
+
+pub fn parse_events(text: str, now_ms: i64) -> Vec<Event> {
+    if text.len() > MAX_STORE_FILE_BYTES { return [] }
+    let entries: Vec<(i64, str, Event)> = []
+    for line in text.lines() {
+        let row = try std.json.decode<Event>(line)
+        if row is .Ok(event) {
+            if store_valid_state(event.state) && store_valid_time(event.t, now_ms) {
+                entries.push((store_timestamp_ns(event.t) ?? 0, std.json.encode(event), event.clone()))
+            }
+        }
+    }
+    store_sorted(move entries)
+}
+
+priv fn store_text(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_STORE_FILE_BYTES)?
+        .Some(try { bytes.to_str()? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path) })
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?,
+    }
+}
+
+priv fn store_bundle(dir: str) -> ImportBundle needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "import.json")
+    let .Some(text) = store_text(path)? else { return ImportBundle { samples: [], events: [] } }
+    try { std.json.decode<ImportBundle>(text)? } catch { std.json.Bad { .. } => fail std.sys.io(.Invalid, path) }
+}
+
+priv fn store_jsonl<T: std.Json>(rows: [T]) -> str {
+    let text = ""
+    for row in rows { text.push(std.json.encode(row)); text.push("\n") }
+    text
+}
+
+priv fn store_merge_samples(a: [Sample], b: [Sample], now_ms: i64) -> Vec<Sample> {
+    let entries: Vec<(i64, str, Sample)> = []
+    for rows in [a, b] {
+        for row in rows {
+            if store_valid_sample(row, now_ms) {
+                entries.push((store_timestamp_ns(row.t) ?? 0, std.json.encode(row), row.clone()))
+            }
+        }
+    }
+    store_sorted(move entries)
+}
+
+priv fn store_merge_events(a: [Event], b: [Event], now_ms: i64) -> Vec<Event> {
+    let entries: Vec<(i64, str, Event)> = []
+    for rows in [a, b] {
+        for row in rows {
+            if store_valid_state(row.state) && store_valid_time(row.t, now_ms) {
+                entries.push((store_timestamp_ns(row.t) ?? 0, std.json.encode(row), row.clone()))
+            }
+        }
+    }
+    store_sorted(move entries)
+}
+
+/// Reads the ordinary stream plus additive imports; only an explicit networkQuality source is native.
+pub fn read_samples(dir: str, now_ms: i64) -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = store_text(std.path.join(dir, "history.jsonl"))? ?? ""
+    let bundle = store_bundle(dir)?
+    store_merge_samples(parse_samples(text, now_ms), bundle.samples, now_ms)
+}
+
+pub fn read_events(dir: str, now_ms: i64) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = store_text(std.path.join(dir, "events.jsonl"))? ?? ""
+    let bundle = store_bundle(dir)?
+    store_merge_events(parse_events(text, now_ms), bundle.events, now_ms)
+}
+
+priv fn store_publish(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    if text.len() > MAX_STORE_FILE_BYTES { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+/// Atomically replaces only the ordinary stream; additive imported rows remain until retention expires.
+/// Writers sharing a store must hold acquire_store_lock across read/modify/write.
+pub fn write_samples(dir: str, rows: [Sample]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    store_publish(dir, "history.jsonl", store_jsonl(rows))?
+}
+
+/// Like write_samples, does not erase the supplemental import snapshot.
+pub fn write_events(dir: str, rows: [Event]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    store_publish(dir, "events.jsonl", store_jsonl(rows))?
+}
+
+/// Caller owns the returned descriptor; closing it releases the advisory lock.
+pub fn acquire_store_lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let fd = std.sys.Fs.open(std.path.join(dir, "store.lock"), .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    move fd
+}
+
+/// Only source history.jsonl/events.jsonl are read. No valid retained rows is an invalid source.
+/// Publishes both merged streams with one atomic import.json replacement (no two-file partial commit).
+/// Summary counts are the resulting retained, deduplicated destination totals, not newly added rows.
+pub fn import_history(source: str, dest: str, now_ms: i64) -> ImportSummary
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.resolve(source)? == std.sys.Fs.resolve(dest)? { fail std.sys.io(.Invalid, source) }
+    if !std.sys.Fs.exists(source)? { fail std.sys.io(.NotFound, source) }
+    if std.sys.Fs.stat(source)?.kind != .Dir { fail std.sys.io(.NotDir, source) }
+    let lock = acquire_store_lock(dest)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let samples = parse_samples(store_text(std.path.join(source, "history.jsonl"))? ?? "", now_ms)
+    let events = parse_events(store_text(std.path.join(source, "events.jsonl"))? ?? "", now_ms)
+    if samples.is_empty() && events.is_empty() { fail std.sys.io(.Invalid, source) }
+    let merged = ImportBundle {
+        samples: store_merge_samples(read_samples(dest, now_ms)?, samples, now_ms),
+        events: store_merge_events(read_events(dest, now_ms)?, events, now_ms),
+    }
+    let summary = ImportSummary { samples: merged.samples.len(), events: merged.events.len() }
+    store_publish(dest, "import.json", std.json.encode(merged))?
+    summary
+}

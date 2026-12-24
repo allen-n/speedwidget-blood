@@ -1,0 +1,6 @@
+#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = -c ] && [ "$2" = -M ] && [ "$3" = 30 ] || exit 99
+# Null stdin must be EOF; stderr must never fill an unread capture buffer.
+if read -r line; then exit 98; fi
+/usr/bin/head -c 2097152 /dev/zero >&2
+printf '%s' '{"dl_throughput":125000000,"ul_throughput":25000000}'

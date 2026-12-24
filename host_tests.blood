@@ -1,0 +1,19 @@
+namespace speedwidget
+
+test "popover is a hidden interactive floating panel" {
+    let mode = panel_mode()
+    assert mode.starts_hidden()
+    assert mode is ui.SurfaceMode.FloatingPanel { focus: .NonActivating, ignores_mouse: false, .. }
+}
+
+test "popover visibility toggles and dismisses without quitting" {
+    let s = PanelState {}
+    assert !s.visible && !s.quit
+    panel_event(mut s, .Toggle)
+    assert s.visible && !s.quit
+    panel_event(mut s, .Dismiss)
+    assert !s.visible && !s.quit
+    panel_event(mut s, .Toggle)
+    panel_event(mut s, .Quit)
+    assert s.quit
+}

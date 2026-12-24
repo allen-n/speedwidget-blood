@@ -22,7 +22,37 @@ elif [[ -e "$link" ]]; then
     echo "Refusing to overwrite an existing path: $link" >&2
     exit 1
 fi
-/usr/bin/ditto "build/Speedwidget Blood.app" "$destination"
+# Stage beside the destination so bundle replacement uses same-volume renames.
+staging=$(mktemp -d "$applications/.speedwidget-blood-install.XXXXXX")
+staged="$staging/Speedwidget Blood.app"
+backup="$staging/previous.app"
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -e "$backup" || -L "$backup" ]]; then
+        if [[ ! -e "$destination" && ! -L "$destination" ]]; then
+            mv -- "$backup" "$destination" || true
+        fi
+        # Never delete the only remaining old bundle if rollback failed.
+        if [[ -e "$backup" || -L "$backup" ]]; then
+            printf 'Previous installation preserved at: %s\n' "$backup" >&2
+        fi
+    fi
+    rm -rf -- "$staged"
+    if [[ ! -e "$backup" && ! -L "$backup" ]]; then
+        rmdir -- "$staging"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+/usr/bin/ditto "build/Speedwidget Blood.app" "$staged"
+if [[ -e "$destination" ]]; then
+    mv -- "$destination" "$backup"
+fi
+mv -- "$staged" "$destination"
+rm -rf -- "$backup"
 if [[ ! -L "$link" ]]; then
     ln -s "$target" "$link"
 fi

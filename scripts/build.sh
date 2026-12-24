@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 command -v blood >/dev/null || { echo "Install the Blood CLI first: https://blood-lang.org" >&2; exit 1; }
 [[ "$(uname -s)" == Darwin ]] || { echo "This app targets macOS." >&2; exit 1; }
 mkdir -p build
+blood pkg fetch
 blood build --release speedwidget.main -o build/speedwidget-blood
 app="build/Speedwidget Blood.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

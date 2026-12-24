@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Blood is released under the MIT License (see [LICENSE](LICENSE)). It also incorporates or derives
+Blood is released under the MIT License (see [LICENSE](Blood-MIT.txt)). It also incorporates or derives
 from the following third-party works. Each entry lists the files involved, the upstream
 copyright notice, and the license that applies.
 

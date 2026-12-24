@@ -118,7 +118,12 @@ def main():
             run("import", str(busy_source), expected=2)
 
             slow = scratch / "signal-runner"
-            slow.write_text('#!/bin/sh\necho $$ > "$SPEEDWIDGET_BLOOD_CHILD_PID_FILE"\nexec /bin/sleep 30\n')
+            slow.write_text(
+                '#!/bin/sh\n'
+                'pid_file="$SPEEDWIDGET_BLOOD_CHILD_PID_FILE"\n'
+                'printf "%s\\n" "$$" > "$pid_file.tmp" && mv -f "$pid_file.tmp" "$pid_file" || exit 1\n'
+                'exec /bin/sleep 30\n'
+            )
             slow.chmod(0o700)
             runner.unlink()
             runner.symlink_to(slow)

@@ -15,8 +15,16 @@ if [[ -e "$destination" ]]; then
     fi
 fi
 link="$HOME/.local/bin/speedwidget-blood"
-[[ ! -e "$link" || -L "$link" ]] || { echo "Refusing to overwrite a regular file: $link" >&2; exit 1; }
+target="$destination/Contents/MacOS/speedwidget-blood"
+if [[ -L "$link" ]]; then
+    [[ "$(readlink "$link")" == "$target" ]] || { echo "Refusing to replace a symlink owned by another installation: $link" >&2; exit 1; }
+elif [[ -e "$link" ]]; then
+    echo "Refusing to overwrite an existing path: $link" >&2
+    exit 1
+fi
 /usr/bin/ditto "build/Speedwidget Blood.app" "$destination"
-ln -sfn "$destination/Contents/MacOS/speedwidget-blood" "$link"
+if [[ ! -L "$link" ]]; then
+    ln -s "$target" "$link"
+fi
 printf 'Installed %s\nCLI: %s\nOpen at Login stays unchanged; configure it in the popover.\n' "$destination" "$link"
 /usr/bin/open "$destination"

@@ -149,3 +149,41 @@ test "tool failure alone never declares an internet outage" {
         assert !m.metrics.testing && m.metrics.error == "bad JSON"
     }
 }
+
+priv layer TransitionClock(change_ms: i64, before: i64, after: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        if t.ns / 1000000 < change_ms { before } else { after }
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn assert_probe_bytes_at_midnight(midnight: i64) needs { std.sys.Clock } {
+    let m = Monitor { dir: "/unused", state_since: 0, samples: [
+        Sample { t: iso_time(midnight - 60000), state: "online", measurementSource: .Some("reachability"), bytesUsed: 40 },
+        Sample { t: iso_time(midnight + 60000), state: "online", measurementSource: .Some("reachability"), bytesUsed: 50 },
+    ] }
+    assert monitor_status(m, midnight + 43200000).reachabilityBytesToday == 50
+}
+
+test "daily probe bytes use local midnight across daylight saving changes" {
+    // Los Angeles spring and autumn transitions occur after local midnight.
+    provide { TransitionClock(1772964000000, -28800, -25200) } {
+        assert_probe_bytes_at_midnight(1772956800000)
+    }
+    provide { TransitionClock(1793523600000, -25200, -28800) } {
+        assert_probe_bytes_at_midnight(1793516400000)
+    }
+}
+
+test "dashboard preserves the earlier upload and its time after a partial test" {
+    let m = Monitor { dir: "/unused", state_since: 0 }
+    apply_quality(mut m.metrics, Quality { download_mbps: .Some(480.0), upload_mbps: .Some(94.0) }, 1000)
+    apply_quality(mut m.metrics, Quality { download_mbps: .Some(500.0), error: "missing upload" }, 2000)
+    let s = Dashboard {}
+    dashboard_from_monitor(mut s, m, 3000)
+    assert s.download == .Some(500.0) && s.download_at == .Some(2000)
+    assert s.upload == .Some(94.0) && s.upload_at == .Some(1000)
+    assert s.last_test_ms == .Some(2000)
+}

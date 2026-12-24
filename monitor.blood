@@ -261,12 +261,20 @@ pub fn finish_quality(mut m: Monitor, q: Quality, now_ms: i64) needs { std.sys.F
     record_event(mut m, if q.error.is_empty() { "Manual networkQuality test completed" } else { q.error }, !q.error.is_empty(), now_ms)?
 }
 
+fn local_day(at_ms: i64) -> i64 needs { std.sys.Clock } {
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: at_ms * 1000000 }) ?? 0
+    let local_ms = at_ms + offset * 1000
+    let day = local_ms / 86400000
+    if local_ms < 0 && local_ms % 86400000 != 0 { day - 1 } else { day }
+}
+
 pub fn monitor_status(m: Monitor, now_ms: i64) -> Status needs { std.sys.Clock } {
-    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: now_ms * 1000000 }) ?? 0
-    let day_start = (now_ms + offset * 1000) / 86400000 * 86400000 - offset * 1000
+    let today = local_day(now_ms)
     let bytes = m.minute_bytes
     for row in m.samples {
-        if (timestamp_ms(row.t) ?? 0) >= day_start && (row.measurementSource == .Some("networkQuality") || row.measurementSource == .Some("reachability")) {
+        if row.bytesUsed == 0 || (row.measurementSource != .Some("networkQuality") && row.measurementSource != .Some("reachability")) { continue }
+        // The offset can change between the sample and now, even on the same local date.
+        if timestamp_ms(row.t) is .Some(at) && local_day(at) == today {
             bytes += row.bytesUsed
         }
     }
@@ -297,7 +305,9 @@ pub fn dashboard_from_monitor(mut s: Dashboard, m: Monitor, now_ms: i64) {
     s.connection = m.connection.clone()
     s.state = m.state
     s.download = m.metrics.download
+    s.download_at = m.metrics.download_at
     s.upload = m.metrics.upload
+    s.upload_at = m.metrics.upload_at
     s.idle_ms = m.metrics.idle_ms
     s.rpm = m.metrics.rpm
     s.ping_ms = m.ping_ms

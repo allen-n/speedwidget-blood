@@ -19,7 +19,9 @@ pub struct Dashboard {
     connection: Connection = Connection {}
     state: Link = .Offline
     download: Option<f64> = .None
+    download_at: Option<i64> = .None
     upload: Option<f64> = .None
+    upload_at: Option<i64> = .None
     idle_ms: Option<f64> = .None
     rpm: Option<f64> = .None
     ping_ms: Option<f64> = .None
@@ -162,12 +164,15 @@ pub fn draw_dashboard(s: Dashboard, mut v: ui.View<UiMsg>) {
         v.text_box("network", if s.connection.pathUp { "${s.connection.network} / ${s.connection.interface}" } else if s.last_test_ms.is_some() { "No active network · last results retained" } else { "No active network" }, .Fill, .Hug, muted)
         v.row("hero", ui.Box { gap: 4.0, align: .Center }) { mut v =>
             v.col("measurements", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
-                v.text("download-label", "↓ LAST DOWNLOAD", muted)
+                let retained_download = s.download_at.is_some() && s.download_at != s.last_test_ms
+                let retained_upload = s.upload_at.is_some() && s.upload_at != s.last_test_ms
+                v.text("download-label", if retained_download { "↓ DOWNLOAD · RETAINED" } else { "↓ LAST DOWNLOAD" }, muted)
                 v.row("download", ui.Box { gap: 6.0, align: .End }) { mut v =>
                     v.text("value", decimal(s.download, 1), large)
                     v.text("unit", "Mbps", muted)
                 }
-                v.text("upload", "↑ ${decimal(s.upload, 1)} Mbps upload", blue)
+                let upload_label = if retained_upload { "upload · retained" } else { "upload" }
+                v.text("upload", "↑ ${decimal(s.upload, 1)} Mbps $upload_label", blue)
             }
             v.canvas("terrain", ui.Size { w: 112.0, h: 112.0 }) { mut c, _time => paint_terrain(mut c) }
             v.decorative()

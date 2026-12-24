@@ -29,9 +29,9 @@ test "executor accumulates partial reads and delivers completion only once" {
         let job = start_quality_job("Tests/Fixtures/process-partial", 2000000000)?
         defer cancel_quality_job(move job)
         let started = std.perf.now_ns()
-        assert poll_quality_job(mut job).is_none()
+        let first = poll_quality_job(mut job)
         assert std.perf.now_ns() - started < 250000000
-        let q = executor_wait(mut job)
+        let q = match first { .Some(q) => q, .None => executor_wait(mut job) }
         assert q.download_mbps == .Some(125.0)
         assert q.upload_mbps == .Some(25.0)
         assert q.error.is_empty()

@@ -101,7 +101,9 @@ pub fn rate_stability(rows: [Sample], events: [Event], state: Link, now_ms: i64)
     let from = now_ms - 3600000
     for event in events {
         if event.note is .Some(note) && note.starts_with("network: ") {
-            from = std.num.max(from, timestamp_ms(event.t) ?? from)
+            if timestamp_ms(event.t) is .Some(at) && at <= now_ms {
+                from = std.num.max(from, at)
+            }
         }
     }
     let result = Stability { since: iso_time(from) }

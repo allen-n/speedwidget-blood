@@ -154,10 +154,10 @@ test "quality JSON uses snake case and preserves absent measurements" {
 
 test "quality captured and synthetic fixtures" {
     provide { std.sys.Host } {
-        let captured = std.sys.Fs.read_text("Tests/Fixtures/networkQuality-error.json")?
+        let captured = std.sys.Fs.read_text("tests/fixtures/networkQuality-error.json")?
         let error = parse_quality(captured, 0)
         assert error.error.contains("NetworkQualityErrorDomain (1000)")
-        let full = parse_quality(std.sys.Fs.read_text("Tests/Fixtures/networkQuality-complete.json")?, 0)
+        let full = parse_quality(std.sys.Fs.read_text("tests/fixtures/networkQuality-complete.json")?, 0)
         assert full.download_mbps == .Some(125.0)
         assert full.upload_mbps == .Some(25.0)
         assert full.idle_ms == .Some(24.5)

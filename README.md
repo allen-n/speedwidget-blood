@@ -150,6 +150,14 @@ Pull requests targeting `main` run `scripts/test.sh` on an Apple Silicon macOS r
 
 Real Apple throughput, prolonged sleep/roaming, macOS login approval, and installation on other Macs require explicit/manual validation. The default suite does not spend bandwidth to claim those are tested.
 
+### Try release packaging before merging
+
+The **Build release app** workflow also runs on pull requests targeting `main`. It tests/builds the PR merge commit, derives a dry-run version from the app metadata, and packages the same app ZIP and checksums. It still checks matching package/plist versions, architecture and signature, but does not require a real tag or `main` ancestry.
+
+To try a build, open the PR's **Build release app** Actions run, wait for the build job, and download `pr-dry-run-<run-id>` under **Artifacts** (retained for 30 days). Extract that artifact download to get the app ZIP and `SHA256SUMS`, then follow the download/checksum instructions above. PR artifacts are unreviewed test builds, not official releases, and have the same Gatekeeper limitations.
+
+PR runs have read-only repository permissions. The release-attachment job is skipped: dry-runs never create a release or attach/replace release assets. Only an actual published stable release enables that job.
+
 ### Publishing a release
 
 1. Update `version` in `package.blood` and `CFBundleShortVersionString` in `resources/Info.plist` to the same version; increment `CFBundleVersion` for a new app build.

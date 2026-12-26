@@ -66,8 +66,9 @@ blood guide packages
 blood check
 blood test                  # local fixtures; no real throughput test
 blood test -k 'wake'         # select a test title
-bash scripts/test.sh        # installer tests, fetch/check/test/lint, native harness
+bash scripts/test.sh        # installer/release tests, fetch/check/test/lint, native harness
 bash scripts/build.sh       # release binary, bundle, plist and signature checks
+python3 scripts/package-release.py v0.1.0  # matching tag; app ZIP + SHA256SUMS
 bash scripts/smoke.sh       # GUI integration, temporary data, loopback, fake runner
 ```
 
@@ -75,6 +76,9 @@ For an uncached final verdict, use `BLOOD_NO_VERDICT_CACHE=1 bash scripts/test.s
 The build never installs or launches the app. Smoke opens a temporary app/panel;
 it does not change the installed app or login settings. It requires a macOS GUI
 session. CI runs the headless suite and builds/verifies the bundle without launch.
+The published-release workflow additionally validates tag/version/main ancestry and
+attaches an ad-hoc-signed app ZIP and checksums. No Developer ID or notarization is
+configured; see the README for publishing steps and Gatekeeper limitations.
 
 ## Change rules
 

@@ -1,0 +1,93 @@
+name: Build release app
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Test and package macOS arm64 app
+    if: '!github.event.release.prerelease'
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release tag, ancestry and versions
+        shell: bash
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
+            echo "Release commit must be on main" >&2; exit 1;
+          }
+          python3 scripts/package-release.py "$RELEASE_TAG" --validate-only
+
+      - name: Install Blood 0.0.22
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh \
+            --output "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Typecheck, test, and lint
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: bash scripts/test.sh
+
+      - name: Build and verify app bundle (no launch)
+        run: bash scripts/build.sh
+
+      - name: Package ad-hoc signed app and checksums (not notarized)
+        run: python3 scripts/package-release.py "$RELEASE_TAG"
+
+      - name: Preserve release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ github.run_id }}
+          overwrite: true
+          path: |
+            build/release/speedwidget-blood-${{ github.event.release.tag_name }}-macos-arm64.zip
+            build/release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+  attach-release:
+    name: Attach app to published release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-${{ github.run_id }}
+          path: release-assets
+
+      - name: Verify checksums and attach assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          (cd release-assets && sha256sum --check SHA256SUMS)
+          gh release upload "$RELEASE_TAG" \
+            "release-assets/speedwidget-blood-${RELEASE_TAG}-macos-arm64.zip" \
+            release-assets/SHA256SUMS --clobber

@@ -8,6 +8,26 @@ A standalone, native macOS menu-bar network monitor written in **Blood**. Ruby c
 
 Rewrites the source-installed behavior of [`allen-n/speedwidget`](https://github.com/allen-n/speedwidget), `feature/latest-results-menu` at `9ae03a0`. The design takes inspiration from [Blood’s native UI demo](https://blood-lang.org/#ui). The original app, CLI, login item and data are left alone.
 
+## Download a release
+
+The [release workflow](.github/workflows/release.yml) builds **Apple Silicon (arm64), macOS 15+** app bundles when a stable GitHub Release is published. No Blood compiler or Xcode installation is needed to run the downloaded app. Intel Macs are not supported.
+
+On the [Releases page](https://github.com/allen-n/speedwidget-blood/releases), look for `speedwidget-blood-vX.Y.Z-macos-arm64.zip` and `SHA256SUMS` (older releases may not have these assets). Download both into the same directory and verify before extracting:
+
+```bash
+shasum -a 256 -c SHA256SUMS
+```
+
+Unzip, quit any existing copy, move **Speedwidget Blood.app** into `~/Applications`, then open it. The ZIP contains the complete app, including its CLI at `Speedwidget Blood.app/Contents/MacOS/speedwidget-blood`; it does not install a shell command or enable Open at Login automatically.
+
+### Gatekeeper warning: not notarized
+
+**Release downloads are ad-hoc signed, not Developer ID signed or Apple-notarized.** The ad-hoc signature checks bundle integrity; it does not establish a verified developer identity. macOS Gatekeeper may block a downloaded copy because Apple cannot verify the developer or check the app for malicious software. Checksums detect changed downloads; they are not a substitute for notarization or proof of safety.
+
+If you trust the release and macOS blocks it, first attempt to open the app, then go to **System Settings → Privacy & Security**, find the blocked-app message, and choose **Open Anyway** if offered. Confirm the subsequent prompt. See [Apple's instructions](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac). Managed Macs may prohibit this override. Do not disable Gatekeeper globally or override a warning that the app is damaged or contains malware.
+
+Developer ID signing and notarization are deferred; no Apple signing credentials are used by this workflow. You can instead build from source below.
+
 ## Build and run
 
 Requires Apple Silicon, macOS 15+, Xcode Command Line Tools 16.3+, and the [Blood CLI](https://blood-lang.org). The project pins Blood **0.0.22** and commits its dependency lockfile. The current toolchain emits a macOS 15.0 deployment target; runtime checks here were performed on macOS 27.2.1 / Apple Silicon, not every supported release.
@@ -27,7 +47,7 @@ If no gauge appears, launch the bundled executable in Terminal to see startup er
 
 Use `build/speedwidget-blood status` in another terminal to check whether the monitor is publishing. The bundle-startup smoke test covers the already-accessory state selected by macOS for `LSUIElement` apps.
 
-Builds are local, ad-hoc signed, and unsandboxed; this is not an App Store/notarized distribution. Building does not install, launch, run a throughput test, or change login preferences.
+Source builds and release downloads are ad-hoc signed and unsandboxed; this is not an App Store/notarized distribution. Building does not install, launch, run a throughput test, or change login preferences.
 
 ### Optional install
 
@@ -129,6 +149,15 @@ build/speedwidget-blood --host-smoke
 Pull requests targeting `main` run `scripts/test.sh` on an Apple Silicon macOS runner using Blood 0.0.22. CI performs typechecking, all Blood tests, project lint, native adapter tests, and a release app-bundle build with plist/signature verification; it does not launch the GUI or run real bandwidth-heavy tests.
 
 Real Apple throughput, prolonged sleep/roaming, macOS login approval, and installation on other Macs require explicit/manual validation. The default suite does not spend bandwidth to claim those are tested.
+
+### Publishing a release
+
+1. Update `version` in `package.blood` and `CFBundleShortVersionString` in `resources/Info.plist` to the same version; increment `CFBundleVersion` for a new app build.
+2. Merge the release commit and workflow into `main`. Create a matching tag such as `v0.1.0` on a commit reachable from `main`.
+3. Publish a **stable GitHub Release** for that tag. A tag push alone does not trigger packaging; drafts and prereleases do not build.
+4. Wait for **Build release app** to pass. It validates the tag/versions/ancestry, runs the headless test suite, builds and checks the bundle on macOS, then attaches the versioned app ZIP and `SHA256SUMS` using a separate upload job. No GUI, real throughput test, installation, signing credentials or notarization service is involved. Mention the Gatekeeper limitation in the release notes too.
+
+Only canonical `vMAJOR.MINOR.PATCH` tags are accepted. Failed tests/builds/validation prevent asset upload. Re-running the workflow replaces same-named assets on that release; it does not create another release. For local packaging after `bash scripts/build.sh`, run `python3 scripts/package-release.py v0.1.0` with the matching version. Outputs go to `build/release/`.
 
 ## Implementation
 

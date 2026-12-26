@@ -165,11 +165,11 @@ test "cli test timeout cleans own request and missing or stale monitor never enq
 
 test "cli once uses only explicit fake executable and reports success or partial failure" {
     provide { std.sys.Host } { provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_NETWORK_QUALITY_EXECUTABLE", "Tests/Fixtures/process-normal")
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_NETWORK_QUALITY_EXECUTABLE", "tests/fixtures/process-normal")
         assert dispatch_cli(["--once"]) == .Some(0)
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"burstMbps\":125")
         std.sys.Stdio.Capture.clear_stdout()
-        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_NETWORK_QUALITY_EXECUTABLE", "Tests/Fixtures/process-nonzero")
+        std.sys.Env.Test.set("SPEEDWIDGET_BLOOD_NETWORK_QUALITY_EXECUTABLE", "tests/fixtures/process-nonzero")
         assert dispatch_cli(["--once"]) == .Some(1)
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"burstMbps\":125")
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"error\"")

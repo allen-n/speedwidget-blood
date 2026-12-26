@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python3 scripts/test-install.py
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-release.py
 blood pkg fetch
 blood check
 blood test "$@"

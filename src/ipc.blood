@@ -32,8 +32,9 @@ priv fn ipc_read_text(path: str, cap: u64) -> str needs { std.sys.Fs } fails { s
     try { bytes.to_str()? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, path) }
 }
 
-/// At most 32 directory entries are inspected per tick. Invalid safe-named files are
-/// unlinked, never recursively removed; only successfully unlinked valid requests launch.
+/// Enumerates the directory, processing at most 32 safe-named non-directory candidates.
+/// Ignored clutter never consumes that budget. Invalid candidates are unlinked, never
+/// recursively removed; only successfully unlinked valid requests launch.
 pub fn take_requests(dir: str, now_ms: i64) -> Vec<CliRequest> needs { std.sys.Fs } fails { std.sys.IoError } {
     let directory = std.path.join(dir, "requests")
     let entries = try { std.sys.Fs.list(directory)? } catch {
@@ -43,11 +44,11 @@ pub fn take_requests(dir: str, now_ms: i64) -> Vec<CliRequest> needs { std.sys.F
     let requests: Vec<CliRequest> = []
     let inspected = 0u64
     for entry in entries {
-        if inspected >= 32 { break }
-        inspected += 1
         if !entry.name.ends_with(".json") { continue }
         let id = entry.name[0..entry.name.len() - 5]
         if !ipc_valid_id(id) || entry.kind == .Dir { continue }
+        if inspected >= 32 { break }
+        inspected += 1
         let path = ipc_path(dir, "requests", id)
         let request: Option<CliRequest> = try {
             .Some(std.json.decode<CliRequest>(ipc_read_text(path, 2048)?)?)

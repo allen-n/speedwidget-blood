@@ -13,7 +13,7 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "build/speedwidget-blood"
 BUNDLE_BINARY = ROOT / "build/Speedwidget Blood.app/Contents/MacOS/speedwidget-blood"
-FIXTURES = ROOT / "Tests/Fixtures"
+FIXTURES = ROOT / "tests/fixtures"
 
 
 def main():

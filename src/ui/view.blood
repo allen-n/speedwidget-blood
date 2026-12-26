@@ -134,7 +134,7 @@ priv fn draw_settings(s: Dashboard, mut v: ui.View<UiMsg>) {
     let button = quiet_button(mut v)
     let muted = type_style(mut v, 11.0, 0xa0a5b0)
     divider(mut v, "settings-line")
-    let login_label = if s.login == 1 { "Open at Login · On" } else if s.login == 0 { "Open at Login · Off" } else { "Open at Login · Check / configure" }
+    let login_label = if s.login == 1 { "Open at Login · On" } else if s.login == 0 { "Open at Login · Off" } else if s.login == 2 { "Open at Login · Pending · Cancel" } else { "Open at Login · Check / configure" }
     v.button_box("login", login_label, .Fill, .Hug, button, .Login)
     if s.login == 0 || s.login == 1 { v.describe_switch(s.login == 1) }
     v.button_box("data", "Show Data Folder", .Fill, .Hug, button, .OpenData)
@@ -235,7 +235,8 @@ pub fn draw_dashboard(s: Dashboard, mut v: ui.View<UiMsg>) {
         v.text("bandwidth-warning", if s.connection.metered || s.connection.iPhoneHotspot { "Metered / hotspot · data-heavy, full-bandwidth test" } else { "Data-heavy · uses your connection’s full bandwidth" }, muted)
         if !s.error.is_empty() {
             v.text_box("error", "Test failed: ${s.error}", .Fill, .Hug, type_style(mut v, 12.0, 0xfa536e))
-        } else if !s.notice.is_empty() {
+        }
+        if !s.notice.is_empty() {
             v.text_box("notice", s.notice, .Fill, .Hug, muted)
         } else {
             v.text_box("notice", if !s.connection.pathUp { "Offline now. History is not a live speed reading." } else { "No automatic full tests. Run one when you choose." }, .Fill, .Hug, muted)

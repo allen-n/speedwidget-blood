@@ -1,0 +1,105 @@
+namespace speedwidget
+
+test "status omits unavailable metrics and unknown total test traffic" {
+    let text = std.json.encode(Status {})
+    assert !text.contains("\"burstMbps\"")
+    assert !text.contains("widgetBytesToday")
+    assert !text.contains("\"lastFailedTest\"")
+    assert text.contains("\"publicIP\":\"\"")
+    assert text.contains("\"reachabilityBytesToday\":0")
+}
+
+test "legacy estimates are not native aggregate speeds" {
+    let rows = [Sample { t: iso_time(1000), state: "online", burstMbps: .Some(999.0) }]
+    assert window_stats(rows, 2000).maxBurstMbps is .None
+}
+
+test "explicit test rows are not additional offline minutes" {
+    let rows = [
+        Sample { t: iso_time(1000), state: "offline", measurementSource: .Some("networkQuality"), burstFailed: .Some(true) },
+        Sample { t: iso_time(2000), state: "offline", measurementSource: .Some("reachability") },
+    ]
+    let window = window_stats(rows, 3000)
+    assert window.minutesOffline == 1 && window.failedTests == 1
+    let events = [Event { t: iso_time(1000), state: "offline", link: "", note: .Some("networkQuality failed"), testFailed: .Some(true) }]
+    let stability = rate_stability(rows, events, .Offline, 3000)
+    assert stability.drops == 0 && stability.downMinutes == 1 && stability.label == "down"
+}
+
+test "future network changes do not hide probe failures after a clock correction" {
+    let rows = [
+        Sample { t: iso_time(3600000), state: "online", pingFails: .Some(8) },
+        Sample { t: iso_time(3900000), state: "online", pingFails: .Some(2) },
+    ]
+    let events = [
+        Event { t: iso_time(3700000), state: "online", link: "Wi-Fi", note: .Some("network: Wi-Fi") },
+        Event { t: iso_time(4200000), state: "online", link: "Ethernet", note: .Some("network: Ethernet") },
+    ]
+    let stability = rate_stability(rows, events, .Online, 4000000)
+    assert stability.since == iso_time(3700000)
+    assert stability.lostPings == 2 && stability.score == 90
+}
+
+test "status stability saturates maximum imported probe loss penalty" {
+    let rows = [Sample { t: iso_time(1000), state: "online", pingFails: .Some(9223372036854775807) }]
+    let stability = rate_stability(rows, [], .Online, 2000)
+    assert stability.lostPings == 9223372036854775807u64
+    assert stability.score == 0 && stability.label == "unstable"
+}
+
+test "status stability saturates accumulated imported probe losses" {
+    let rows = [
+        Sample { t: iso_time(1000), state: "offline", pingFails: .Some(9223372036854775807), burstFailed: .Some(true) },
+        Sample { t: iso_time(2000), state: "online", pingFails: .Some(9223372036854775807) },
+        Sample { t: iso_time(3000), state: "online", pingFails: .Some(9223372036854775807) },
+        Sample { t: iso_time(4000), state: "online", pingFails: .Some(-1) },
+    ]
+    let stability = rate_stability(rows, [], .Online, 5000)
+    assert stability.lostPings == 18446744073709551615u64
+    assert stability.score == 0 && stability.label == "unstable"
+    assert stability.reasons.contains("18446744073709551615 lost probes")
+}
+
+test "status window counts unique passive minutes with offline precedence" {
+    let rows = [
+        Sample { t: iso_time(60000), state: "noInternet" },
+        Sample { t: iso_time(61000), state: "noInternet", measurementSource: .Some("reachability") },
+        Sample { t: iso_time(62000), state: "offline" },
+        Sample { t: iso_time(120000), state: "offline" },
+        Sample { t: iso_time(121000), state: "noInternet" },
+        Sample { t: iso_time(180000), state: "noInternet" },
+        Sample { t: iso_time(181000), state: "noInternet" },
+        Sample { t: iso_time(240000), state: "offline", measurementSource: .Some("networkQuality"), burstFailed: .Some(true) },
+        Sample { t: iso_time(241000), state: "noInternet", measurementSource: .Some("networkQuality"), uploadFailed: .Some(true) },
+        Sample { t: iso_time(242000), state: "online", measurementSource: .Some("networkQuality"), burstMbps: .Some(42.0) },
+    ]
+    let window = window_stats(rows, 300000)
+    assert window.minutesOffline == 2 && window.minutesNoInternet == 1
+    assert window.failedTests == 2 && window.maxBurstMbps == .Some(42.0)
+}
+
+test "status stability counts unique passive down minutes and distinct manual attempts" {
+    let rows = [
+        Sample { t: iso_time(60000), state: "noInternet" },
+        Sample { t: iso_time(61000), state: "offline" },
+        Sample { t: iso_time(62000), state: "offline" },
+        Sample { t: iso_time(120000), state: "offline" },
+        Sample { t: iso_time(180000), state: "offline", measurementSource: .Some("networkQuality"), burstFailed: .Some(true) },
+        Sample { t: iso_time(181000), state: "noInternet", measurementSource: .Some("networkQuality"), uploadFailed: .Some(true) },
+    ]
+    let stability = rate_stability(rows, [], .Online, 240000)
+    assert stability.downMinutes == 2
+    assert stability.failedTests == 2 && stability.score == 50
+    assert stability.reasons.contains("2 min down")
+}
+
+test "status minute buckets respect pre-epoch minute boundaries" {
+    let rows = [
+        Sample { t: iso_time(-60000), state: "noInternet" },
+        Sample { t: iso_time(-1), state: "offline" },
+        Sample { t: iso_time(0), state: "noInternet" },
+    ]
+    let window = window_stats(rows, 1000)
+    assert window.minutesOffline == 1 && window.minutesNoInternet == 1
+    assert rate_stability(rows, [], .Online, 1000).downMinutes == 2
+}

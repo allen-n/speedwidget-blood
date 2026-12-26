@@ -146,13 +146,13 @@ build/speedwidget-blood --host-smoke
 
 `--demo` opens the same fixture-only interactive panel without monitoring, persistence or real actions. `--render` produces the deterministic fixture preview without network or app data. `--host-smoke` briefly opens the fixture panel, checks accessory policy, captures `build/host-smoke.png`, and exits; it does not start the monitor or run a test. Tests cover native JSON validation, partial/failure/timeout/cancellation/output limits, state transitions, persistence/import, source integrity, UI messages/ranges/empty states, and CLI/IPC boundaries. SIGINT/SIGTERM/SIGHUP follow normal cancellation cleanup; smoke checks verify child reaping for both the live app and `--once`. Project-scoped lint permits real sleeps only for OS subprocess integration tests; upstream toolkit advisories are not treated as application findings.
 
-Pull requests targeting `main` run `scripts/test.sh` on an Apple Silicon macOS runner using Blood 0.0.22. CI performs typechecking, all Blood tests, project lint, native adapter tests, and a release app-bundle build with plist/signature verification; it does not launch the GUI or run real bandwidth-heavy tests.
+A single **Build release app** workflow handles pull requests targeting `main` and published stable releases. On an Apple Silicon macOS runner using Blood 0.0.22, each build runs `scripts/test.sh` once for typechecking, all Blood tests, project lint and native adapter tests, then builds/verifies the app bundle and packages a ZIP with checksums. It does not launch the GUI or run real bandwidth-heavy tests. PRs only upload test artifacts; only published releases can attach release assets.
 
 Real Apple throughput, prolonged sleep/roaming, macOS login approval, and installation on other Macs require explicit/manual validation. The default suite does not spend bandwidth to claim those are tested.
 
 ### Try release packaging before merging
 
-The **Build release app** workflow also runs on pull requests targeting `main`. It tests/builds the PR merge commit, derives a dry-run version from the app metadata, and packages the same app ZIP and checksums. It still checks matching package/plist versions, architecture and signature, but does not require a real tag or `main` ancestry.
+For pull requests targeting `main`, **Build release app** tests/builds the PR merge commit, derives a dry-run version from the app metadata, and packages the same app ZIP and checksums. It still checks matching package/plist versions, architecture and signature, but does not require a real tag or `main` ancestry.
 
 To try a build, open the PR's **Build release app** Actions run, wait for the build job, and download `pr-dry-run-<run-id>` under **Artifacts** (retained for 30 days). Extract that artifact download to get the app ZIP and `SHA256SUMS`, then follow the download/checksum instructions above. PR artifacts are unreviewed test builds, not official releases, and have the same Gatekeeper limitations.
 

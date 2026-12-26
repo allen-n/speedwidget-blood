@@ -75,8 +75,8 @@ bash scripts/smoke.sh       # GUI integration, temporary data, loopback, fake ru
 For an uncached final verdict, use `BLOOD_NO_VERDICT_CACHE=1 bash scripts/test.sh`.
 The build never installs or launches the app. Smoke opens a temporary app/panel;
 it does not change the installed app or login settings. It requires a macOS GUI
-session. CI runs the headless suite and builds/verifies the bundle without launch.
-The release workflow also runs PR dry-runs: it packages the PR merge commit and
+session. One combined PR/release workflow runs the headless suite and builds/verifies
+the bundle once per run without launch. On PRs it packages the PR merge commit and
 uploads an app ZIP/checksums as a downloadable Actions artifact, without release
 write permissions or attachment. On published stable releases it additionally
 validates tag/main ancestry and attaches the assets to the release. No Developer ID

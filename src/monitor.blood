@@ -183,7 +183,7 @@ fn observe_connection(mut m: Monitor, now_ms: i64, now_ns: u64) needs { NetworkH
     transition(mut m, next_link(m.state, m.connection.pathUp, .None, m.failures), now_ms)?
 }
 
-fn finish_probe(mut m: Monitor, ok: bool, latency: f64, now_ms: i64, now_ns: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn finish_probe(mut m: Monitor, ok: bool, latency: f64, now_ms: i64, now_ns: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     m.probing = false
     if ok {
         m.failures = 0
@@ -195,7 +195,7 @@ fn finish_probe(mut m: Monitor, ok: bool, latency: f64, now_ms: i64, now_ns: u64
     }
     transition(mut m, next_link(m.state, m.connection.pathUp, .Some(ok), m.failures), now_ms)?
     if ok { m.wake_recovering = false }
-    m.next_probe_ns = now_ns + if m.state == .Online { 60000000000 } else { 10000000000 }
+    m.next_probe_ns = now_ns + if m.state == .Online && !m.wake_recovering { 60000000000 } else { 10000000000 }
 }
 
 fn close_minute(mut m: Monitor, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -246,6 +246,10 @@ pub fn tick_monitor(mut m: Monitor, now_ms: i64, now_ns: u64, probe_host: str, p
         }
     }
     if m.wake_recovering && now_ns >= m.wake_deadline_ns {
+        if m.wake_was_online && m.state == .Online {
+            // Keep this transition sleep bookkeeping; the unavailable event counts the outage once.
+            transition(mut m, if m.connection.pathUp { .NoInternet } else { .Offline }, now_ms)?
+        }
         m.wake_recovering = false
         if m.wake_was_online && m.state != .Online {
             record_event(mut m, "Connection unavailable after wake recovery period", false, now_ms)?

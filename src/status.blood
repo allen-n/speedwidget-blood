@@ -75,9 +75,17 @@ pub struct Status {
     stability: Option<Stability> = .None
 }
 
+priv fn status_minute(at: i64) -> i64 {
+    let minute = at / 60000
+    // Match timestamp minute boundaries before the epoch as well.
+    if at < 0 && at % 60000 != 0 { minute - 1 } else { minute }
+}
+
 pub fn window_stats(rows: [Sample], now_ms: i64) -> WindowStats {
     let result = WindowStats {}
     let pings: Vec<f64> = []
+    let offline = Set.new<i64>()
+    let no_internet = Set.new<i64>()
     for row in rows {
         let at = timestamp_ms(row.t) ?? 0
         if at < now_ms - 21600000 || at > now_ms { continue }
@@ -88,10 +96,16 @@ pub fn window_stats(rows: [Sample], now_ms: i64) -> WindowStats {
         }
         if row.burstFailed == .Some(true) || row.uploadFailed == .Some(true) { result.failedTests += 1 }
         if row.measurementSource != .Some("networkQuality") {
-            if row.state == "offline" { result.minutesOffline += 1 }
-            if row.state == "noInternet" { result.minutesNoInternet += 1 }
+            let minute = status_minute(at)
+            if row.state == "offline" {
+                offline.insert(minute)
+                no_internet.remove(minute)
+            }
+            if row.state == "noInternet" && !offline.contains(minute) { no_internet.insert(minute) }
         }
     }
+    result.minutesOffline = offline.len()
+    result.minutesNoInternet = no_internet.len()
     pings.sort()
     if !pings.is_empty() { result.medianPingMs = .Some(pings[pings.len() / 2]) }
     result
@@ -108,14 +122,16 @@ pub fn rate_stability(rows: [Sample], events: [Event], state: Link, now_ms: i64)
     }
     let result = Stability { since: iso_time(from) }
     let pings: Vec<f64> = []
+    let down = Set.new<i64>()
     for row in rows {
         let at = timestamp_ms(row.t) ?? 0
         if at < from || at > now_ms { continue }
         if row.pingMs is .Some(ping) { pings.push(ping) }
         if row.burstFailed == .Some(true) || row.uploadFailed == .Some(true) { result.failedTests += 1 }
-        if row.pingFails is .Some(count) && count > 0 { result.lostPings += count.to_u64() }
-        if row.state != "online" && row.measurementSource != .Some("networkQuality") { result.downMinutes += 1 }
+        if row.pingFails is .Some(count) && count > 0 { result.lostPings = result.lostPings.saturating_add(count.to_u64()) }
+        if row.state != "online" && row.measurementSource != .Some("networkQuality") { down.insert(status_minute(at)) }
     }
+    result.downMinutes = down.len()
     for event in events {
         let at = timestamp_ms(event.t) ?? 0
         if at < from || at > now_ms || event.state == "online" || event.testFailed == .Some(true) { continue }
@@ -132,7 +148,11 @@ pub fn rate_stability(rows: [Sample], events: [Event], state: Link, now_ms: i64)
         result.pingP90Ms = .Some(p90)
         jitter = p90 > median * 2.5 && p90 > 500.0
     }
-    let penalty = result.drops * 25 + result.failedTests * 15 + result.lostPings * 5 + result.downMinutes * 10 + if jitter { 20 } else { 0 }
+    let penalty = result.drops.saturating_mul(25)
+        .saturating_add(result.failedTests.saturating_mul(15))
+        .saturating_add(result.lostPings.saturating_mul(5))
+        .saturating_add(result.downMinutes.saturating_mul(10))
+        .saturating_add(if jitter { 20 } else { 0 })
     result.score = 100 - std.num.min(penalty, 100).to_i64()
     result.label = if state != .Online { "down" } else if result.score >= 80 { "stable" } else { "unstable" }
     if result.drops > 0 { result.reasons.push("${result.drops} drops") }

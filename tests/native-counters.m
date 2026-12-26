@@ -4,6 +4,12 @@
 #include <assert.h>
 
 int main(void) {
+    assert(!sw_login_should_unregister(-1));
+    assert(!sw_login_should_unregister(0));
+    assert(sw_login_should_unregister(1));
+    assert(sw_login_should_unregister(2));
+    assert(!sw_login_should_unregister(3));
+
     struct if_msghdr2 message = {0};
     message.ifm_msglen = sizeof(message);
     message.ifm_type = RTM_IFINFO2;

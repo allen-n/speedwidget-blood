@@ -62,6 +62,21 @@ test "ipc processes at most 32 files per tick" {
     }
 }
 
+test "ipc ignored directory clutter cannot starve a fresh request" {
+    provide { std.sys.MemFs } {
+        for n in 0..40 {
+            ipc_test_put("/ipc", "ignored-$n.txt", CliRequest { id: "1-1", at_ms: 0 })?
+            std.sys.Fs.make_dir_all("/ipc/requests/2-$n.json/keep")?
+        }
+        ipc_test_put("/ipc", "9-9.json", CliRequest { id: "9-9", at_ms: 0 })?
+        let requests = take_requests("/ipc", 0)?
+        assert requests.len() == 1
+        assert requests[0].id == "9-9"
+        assert std.sys.Fs.exists("/ipc/requests/ignored-0.txt")?
+        assert std.sys.Fs.exists("/ipc/requests/2-0.json/keep")?
+    }
+}
+
 test "ipc responses atomically preserve status match own completion and validate ids codes and caps" {
     provide { std.sys.MemFs } {
         let request = CliRequest { id: "12-34", at_ms: 1000 }

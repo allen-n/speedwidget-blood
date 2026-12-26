@@ -7,4 +7,4 @@ clang -fobjc-arc -Werror=nonnull tests/native-counters.m \
     -framework ServiceManagement -framework SystemConfiguration \
     -o build/native-counters-test
 build/native-counters-test
-printf 'Native 64-bit counter snapshot tests passed.\n'
+printf 'Native adapter regression tests passed.\n'

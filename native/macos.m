@@ -320,12 +320,17 @@ int64_t sw_login_status(void) {
     return -1;
 }
 
+static BOOL sw_login_should_unregister(int64_t status) {
+    return status == 1 || status == 2;
+}
+
 int64_t sw_login_toggle(void) {
     lastError = @"";
     if (@available(macOS 13.0, *)) {
-        if (sw_login_status() < 0) { lastError = @"Open at Login requires the built .app bundle."; return -1; }
+        int64_t status = sw_login_status();
+        if (status < 0) { lastError = @"Open at Login requires the built .app bundle."; return -1; }
         NSError *error = nil;
-        BOOL ok = sw_login_status() == 1 ? [SMAppService.mainAppService unregisterAndReturnError:&error]
+        BOOL ok = sw_login_should_unregister(status) ? [SMAppService.mainAppService unregisterAndReturnError:&error]
             : [SMAppService.mainAppService registerAndReturnError:&error];
         if (!ok) lastError = error.localizedDescription ?: @"Cannot change login item.";
         return sw_login_status();

@@ -8,6 +8,14 @@ priv layer SimulatedNetwork(connection: Connection, result: f64): NetworkHost {
     fn probe_cancel() {}
 }
 
+priv layer SimulatedProbeNetwork(connection: Connection, result: f64): NetworkHost {
+    fn generation() -> u64 { connection.generation }
+    fn observe() -> Connection fails { std.sys.IoError } { connection.clone() }
+    fn probe_result() -> f64 { result }
+    fn probe_start(_host: str, _port: str) -> bool { true }
+    fn probe_cancel() {}
+}
+
 test "late old-network failure between observation ticks cannot declare an outage" {
     provide { std.sys.MemFs, Mac } {
         let m = open_monitor("/monitor", 1000, 0)?
@@ -63,6 +71,57 @@ test "brief wake reconnection is sleep bookkeeping rather than an outage" {
         assert m.samples.is_empty()
         tick_monitor(mut m, 378000, 18000000000, "localhost", "443")?
         assert rate_stability(m.samples, m.events, m.state, 378000).drops == 1
+    }
+}
+
+test "wake recovery retries a retained online path before the deadline and ends on success" {
+    let connection = Connection { pathUp: true, interface: "en0", generation: 1 }
+    provide { std.sys.MemFs, SimulatedProbeNetwork(connection, -2.0) } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        m.state = .Online
+        m.connection = connection.clone()
+        monitor_sleep(mut m, true, 2000, 1000000000)?
+        monitor_sleep(mut m, false, 362000, 2000000000)?
+        tick_monitor(mut m, 362100, 2100000000, "localhost", "443")?
+        assert m.probing
+        tick_monitor(mut m, 362200, 2200000000, "localhost", "443")?
+        assert m.state == .Online && m.wake_recovering && m.failures == 1
+        assert m.next_probe_ns == 12200000000 && m.next_probe_ns < m.wake_deadline_ns
+        tick_monitor(mut m, 372200, 12200000000, "localhost", "443")?
+        assert m.probing
+        provide { SimulatedProbeNetwork(connection, 25.0) } {
+            tick_monitor(mut m, 372300, 12300000000, "localhost", "443")?
+            assert m.state == .Online && !m.wake_recovering && m.failures == 0
+            assert m.ping_ms == .Some(25.0) && m.next_probe_ns == 72300000000
+            tick_monitor(mut m, 377000, 17000000000, "localhost", "443")?
+        }
+        assert m.state == .Online && !m.wake_recovering
+        assert [event.clone() for event in m.events if event.note == .Some("Connection unavailable after wake recovery period")].is_empty()
+        assert rate_stability(m.samples, m.events, m.state, 377000).drops == 0
+    }
+}
+
+test "wake recovery expiry rejects stale online after a failed probe exactly once" {
+    let connection = Connection { pathUp: true, interface: "en0", generation: 1 }
+    provide { std.sys.MemFs, SimulatedProbeNetwork(connection, -2.0) } {
+        let m = open_monitor("/monitor", 1000, 0)?
+        m.state = .Online
+        m.connection = connection.clone()
+        monitor_sleep(mut m, true, 2000, 1000000000)?
+        monitor_sleep(mut m, false, 362000, 2000000000)?
+        tick_monitor(mut m, 362100, 2100000000, "localhost", "443")?
+        tick_monitor(mut m, 362200, 2200000000, "localhost", "443")?
+        assert m.state == .Online && m.wake_recovering && m.failures == 1
+        provide { SimulatedProbeNetwork(connection, -1.0) } {
+            tick_monitor(mut m, 377000, 17000000000, "localhost", "443")?
+            assert m.connection.pathUp && m.state == .NoInternet && !m.wake_recovering
+            assert m.state_since == 377000
+            assert m.last_event == "Connection unavailable after wake recovery period"
+            tick_monitor(mut m, 377100, 17100000000, "localhost", "443")?
+        }
+        let events = read_events("/monitor", 377100)?
+        assert [event.clone() for event in events if event.note == .Some("Connection unavailable after wake recovery period")].len() == 1
+        assert rate_stability(m.samples, m.events, m.state, 377100).drops == 1
     }
 }
 

@@ -5,6 +5,48 @@ priv fn view_send(mut s: Dashboard, msg: UiMsg) {
     assert cmds.is_empty()
 }
 
+priv fn dashboard_text(w: ui.Scene<UiMsg>, id: ui.Id) -> str {
+    let node = w.slab.v.decl.find(id) ?? ui.NO_NODE
+    assert node != ui.NO_NODE
+    let at = w.slab.v.decl.text_at[node.to_u64()].to_u64()
+    let len = w.slab.v.decl.text_len[node.to_u64()].to_u64()
+    std.text.from_utf8_slice(w.slab.v.decl.bytes[at..at + len]) ?? ""
+}
+
+test "dashboard failed tests retain independent login and clipboard feedback" {
+    let s = Dashboard { error: "networkQuality exited with status 1" }
+    let w = ui.Scene.open<UiMsg>(256, 396.0, 680.0)
+    let shell = ui.FakeShell {}
+    let root = ui.key("dashboard")
+    for notice in ["Open at Login disabled.", "Approve speedwidget-blood in System Settings → Login Items.", "Cannot change login item.", "Copied the command for this app’s CLI.", "Could not write to the clipboard."] {
+        s.notice = notice.clone()
+        w.invalidate()
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_dashboard)
+        assert dashboard_text(w, root.child("error")) == "Test failed: ${s.error}"
+        assert dashboard_text(w, root.child("notice")) == notice
+        let error = w.slab.shown.find(root.child("error")) ?? 10000u64
+        let notice_node = w.slab.shown.find(root.child("notice")) ?? 10000u64
+        assert error < 10000 && notice_node < 10000
+        let error_bounds = w.slab.shown.presented[error]
+        let notice_bounds = w.slab.shown.presented[notice_node]
+        assert notice_bounds.y >= error_bounds.y + error_bounds.h
+        assert error_bounds.x >= 20.0 && error_bounds.x + error_bounds.w <= 376.0
+        assert notice_bounds.x >= 20.0 && notice_bounds.x + notice_bounds.w <= 376.0
+    }
+    assert s.error == "networkQuality exited with status 1" && s.action == .None
+}
+
+test "dashboard pending login control explicitly cancels approval without configuring settings" {
+    let s = Dashboard { settings: true, login: 2 }
+    let w = ui.Scene.open<UiMsg>(256, 396.0, 680.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_dashboard)
+    let login = ui.key("dashboard").child("login")
+    assert dashboard_text(w, login) == "Open at Login · Pending · Cancel"
+    w.input_with(mut s, .Activate { id: login }, draw_dashboard, update_dashboard)
+    assert s.action == .Login && s.login == 2
+}
+
 test "dashboard defaults range and dismiss never request a test" {
     let s = Dashboard {}
     assert s.action == .None && !s.testing
@@ -146,7 +188,9 @@ test "dashboard measured expanded content remains inside the native panel width"
     let s = Dashboard {
         connection: Connection { pathUp: true, network: "Office Wi-Fi", interface: "en0", wifi: .Some(Wifi { rssiDbm: -58, noiseDbm: -92, linkMbps: 866.0, channel: 44, band: "5 GHz" }) },
         state: .Online, download: .Some(482.6), upload: .Some(94.2), idle_ms: .Some(12.4), rpm: .Some(1248.0),
-        last_test_ms: .Some(0), now_ms: 480000, details: true, settings: true,
+        last_test_ms: .Some(0), now_ms: 480000, details: true, settings: true, login: 2,
+        error: "networkQuality exited with status 1; previous successful measurements retained.",
+        notice: "Approve speedwidget-blood in System Settings → Login Items.",
         points: [HistoryPoint { at_ms: 0, download: .Some(482.6), upload: .Some(94.2) }]
     }
     let w = ui.Scene.open<UiMsg>(256, 396.0, 680.0)
@@ -155,7 +199,16 @@ test "dashboard measured expanded content remains inside the native panel width"
     for f in ui.lint_layout(w, ui.LayoutLintConfig {}) {
         assert f.rule != .ContentOverflow && f.rule != .CanvasOverflow && f.rule != .DuplicateSiblingKey
     }
-    let footer = w.slab.shown.find(ui.key("dashboard").child("footer")) ?? 10000u64
+    let root = ui.key("dashboard")
+    assert dashboard_text(w, root.child("error")) == "Test failed: ${s.error}"
+    assert dashboard_text(w, root.child("notice")) == s.notice
+    for key in ["error", "notice", "login"] {
+        let node = w.slab.shown.find(root.child(key)) ?? 10000u64
+        assert node < 10000
+        let bounds = w.slab.shown.presented[node]
+        assert bounds.x >= 20.0 && bounds.x + bounds.w <= 376.0
+    }
+    let footer = w.slab.shown.find(root.child("footer")) ?? 10000u64
     assert footer < 10000
     let bounds = w.slab.shown.presented[footer]
     assert bounds.x >= 20.0 && bounds.x + bounds.w <= 376.0

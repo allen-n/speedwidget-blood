@@ -35,3 +35,6 @@ jobs:
         env:
           BLOOD_NO_VERDICT_CACHE: "1"
         run: bash scripts/test.sh
+
+      - name: Build and verify app bundle (no launch)
+        run: bash scripts/build.sh

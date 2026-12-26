@@ -126,11 +126,15 @@ build/speedwidget-blood --host-smoke
 
 `--demo` opens the same fixture-only interactive panel without monitoring, persistence or real actions. `--render` produces the deterministic fixture preview without network or app data. `--host-smoke` briefly opens the fixture panel, checks accessory policy, captures `build/host-smoke.png`, and exits; it does not start the monitor or run a test. Tests cover native JSON validation, partial/failure/timeout/cancellation/output limits, state transitions, persistence/import, source integrity, UI messages/ranges/empty states, and CLI/IPC boundaries. SIGINT/SIGTERM/SIGHUP follow normal cancellation cleanup; smoke checks verify child reaping for both the live app and `--once`. Project-scoped lint permits real sleeps only for OS subprocess integration tests; upstream toolkit advisories are not treated as application findings.
 
-Pull requests targeting `main` run `scripts/test.sh` on an Apple Silicon macOS runner using Blood 0.0.22. CI performs typechecking, all Blood tests, project lint, and native counter tests; it does not launch the GUI or run real bandwidth-heavy tests.
+Pull requests targeting `main` run `scripts/test.sh` on an Apple Silicon macOS runner using Blood 0.0.22. CI performs typechecking, all Blood tests, project lint, native adapter tests, and a release app-bundle build with plist/signature verification; it does not launch the GUI or run real bandwidth-heavy tests.
 
 Real Apple throughput, prolonged sleep/roaming, macOS login approval, and installation on other Macs require explicit/manual validation. The default suite does not spend bandwidth to claim those are tested.
 
 ## Implementation
+
+Blood sources and neighboring `*_tests.blood` files live in `src/`; dashboard rendering and preview code live in `src/ui/`. The macOS adapter is in `native/`, bundle assets in `resources/`, and non-Blood test harnesses/fixtures in `tests/`. This remains one Blood package and namespace.
+
+See the [development guide](docs/development.md) for the source map, architecture, commands and change rules.
 
 Blood owns state, scheduling, subprocess supervision, parsing, persistence, CLI, drawing, and UI updates. `native/macos.m` is a narrow adapter for AppKit’s status item, local Network/CoreWLAN observations, TCP connect, clipboard, Finder and login services. The UI toolkit renders a native panel on the GPU. No custom Swift, HTML runtime, or remote API is needed.
 
